@@ -3,7 +3,7 @@ import Foundation
 
 @Observable
 final class QuickActionService {
-    static let newTaskActionType = "com.arjen.transit.new-task"
+    static let newTaskActionType = "rtob.dev.transit.new-task"
 
     /// Scene session identifiers with a pending "new task" action.
     /// Orphaned entries (from scenes closed before consumption) are harmless —

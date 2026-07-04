@@ -5,7 +5,7 @@ SHELL = /bin/bash
 
 SCHEME = Transit
 PROJECT = Transit/Transit.xcodeproj
-BUNDLE_ID = me.nore.ig.Transit
+BUNDLE_ID = rtob.dev.Transit
 CONFIG ?= Debug
 
 # Pipe through xcbeautify if available, otherwise raw output

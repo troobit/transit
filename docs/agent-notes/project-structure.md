@@ -4,8 +4,36 @@
 - **Project**: `Transit/Transit.xcodeproj`
 - **Scheme**: `Transit`
 - **File System Sync**: Enabled — Xcode auto-discovers files from disk, no need to update pbxproj
-- **Bundle ID**: `me.nore.ig.Transit`
-- **CloudKit container**: `iCloud.me.nore.ig.Transit`
+- **Bundle ID**: `rtob.dev.Transit` (tests: `rtob.dev.TransitTests`, UI tests: `rtob.dev.TransitUITests`)
+- **Development team**: `6G974YC4Z2`
+- **CloudKit container**: `iCloud.rtob.dev.Transit`
+
+### Identifier scheme (uplifted from upstream)
+
+This fork uses the `rtob.dev` identifier scheme; upstream used `me.nore.ig` (and
+`com.arjen.transit.new-task` for the home-screen quick action). All identifiers
+were renamed in one pass: bundle IDs and `DEVELOPMENT_TEAM` in the pbxproj,
+`BUNDLE_ID` in the Makefile, the quick action type in `Info.plist` and
+`QuickActionService`, the OSLog subsystem in `ContainerFactory`, the CloudKit
+container in `SyncManager` and `Transit.entitlements`, and the dispatch queue
+label in `ConnectivityMonitor`.
+
+Gotchas:
+
+- **CloudKit container must exist in the team account.** The entitlements
+  reference `iCloud.rtob.dev.Transit`; if the team provisioning profile doesn't
+  include it yet, `make build-macos` fails with "Provisioning profile ... doesn't
+  support the iCloud.rtob.dev.Transit iCloud Container". Fix by running the same
+  xcodebuild invocation once with `-allowProvisioningUpdates` (registers the
+  container and regenerates the profile); after that the plain Makefile targets
+  work. Do not empty the icloud-container-identifiers array to force a build.
+- **Do not ad-hoc-sign the test bundles on macOS.** Setting
+  `CODE_SIGN_IDENTITY[sdk=macosx*] = "-"` on TransitTests makes `make test-quick`
+  fail to load the bundle ("mapping process and mapped file (non-platform) have
+  different Team IDs") because the host app is team-signed. Leave test targets on
+  default automatic signing with the same team.
+- CloudKit user data does not migrate across container renames — the new
+  container starts empty.
 
 ## Targets
 1. **Transit** — main app (iOS 26 / macOS 26)
