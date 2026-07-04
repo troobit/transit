@@ -30,7 +30,7 @@
 ### ColumnView
 - Frosted glass panel background per theme (rounded corners, 14pt)
 - Header with column name + task count, divider below header
-- Empty state via `EmptyStateView` when no tasks
+- Empty state via `EmptyStateView` when no tasks — gated by `showsEmptyState` (default `true`); `false` while the board-level empty-state overlay is visible (see Empty States below)
 - Done/Abandoned column: separator divider before first abandoned task
 - `onDrop: ((String) -> Bool)?` callback for drag-and-drop
 - `.contentShape(.rect)` required for reliable drop hit-testing (Spacers/ScrollViews don't cover full frame without it)
@@ -62,6 +62,19 @@
 - Lists all projects with color dot, name, checkmark
 - Toggle project selection in/out of `selectedProjectIDs`
 - Clear button appears when filter is active
+
+## Empty States (board-level vs per-column)
+
+Two kinds of empty state exist, and they MUST be mutually exclusive:
+
+- **Board-level overlay**: `DashboardView` applies `.overlay { DashboardEmptyStateOverlay(kind:) }` to the whole board. `DashboardLogic.emptyStateKind(...)` (pure, T-198) picks `.noTasks` (empty DB), `.search` (search-only, no matches), `.filtered` (filters, no matches), or `.none`.
+- **Per-column label**: `ColumnView` renders `EmptyStateView("No tasks in X")` when its task list is empty.
+
+**Invariant (bugfix: spec-column-empty-overlay)**: columns suppress their own empty labels whenever the board overlay is visible. `DashboardLogic.showsColumnEmptyStates(boardEmptyState:)` returns `true` only for `.none`; DashboardView passes the result down through `KanbanBoardView`/`SingleColumnView` to `ColumnView.showsEmptyState`. Regression tests: `DashboardEmptyStateOverlapTests`.
+
+**Root cause of the original bug**: the board overlay centers over the whole board — i.e. directly on top of the middle column (Spec in the 5-column layout), whose own centered "No tasks in Spec" label sat exactly underneath. Every overlay kind implies all columns are empty, so both rendered at once and the two `ContentUnavailableView`s overlapped. Present since the original dashboard commit (`fad8a01`); most visible on a fresh install. Any new full-board overlay must respect the same rule (check what the board center already renders in every layout).
+
+Note: `DashboardView`'s toolbar-button computed properties live in a same-file `extension DashboardView` to keep the struct body under SwiftLint's `type_body_length` (250 lines).
 
 ## Column Filtering & Sorting Logic
 Implemented in `DashboardView.buildFilteredColumns()`:

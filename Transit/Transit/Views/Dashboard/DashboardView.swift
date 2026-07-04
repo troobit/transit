@@ -67,6 +67,18 @@ struct DashboardView: View {
         // and the empty-state overlay, so buildFilteredColumns runs once per
         // render pass instead of once for each consumer. [T-198]
         let columns = filteredColumns
+        // Compute the overlay kind once: the board needs it too, so columns can
+        // suppress their own empty labels while the board-level overlay is
+        // visible (they would otherwise overlap). [bugfix: spec-column-empty-overlay]
+        let emptyStateKind = DashboardLogic.emptyStateKind(
+            hasAnyTask: !allTasks.isEmpty,
+            columnsAllEmpty: columns.values.allSatisfy(\.isEmpty),
+            searchText: effectiveSearchText,
+            hasOtherFilters: hasOtherFilters
+        )
+        let showsColumnEmptyStates = DashboardLogic.showsColumnEmptyStates(
+            boardEmptyState: emptyStateKind
+        )
         GeometryReader { geometry in
             let rawColumnCount = max(1, Int(geometry.size.width / Self.columnMinWidth))
             let columnCount = isPhoneLandscape ? min(rawColumnCount, 3) : rawColumnCount
@@ -75,6 +87,7 @@ struct DashboardView: View {
                 SingleColumnView(
                     columns: columns,
                     selectedColumn: $selectedColumn,
+                    showsColumnEmptyState: showsColumnEmptyStates,
                     onTaskTap: { handleTaskTap($0) },
                     onDrop: handleDrop
                 )
@@ -83,6 +96,7 @@ struct DashboardView: View {
                     columns: columns,
                     visibleCount: min(columnCount, 5),
                     initialScrollTarget: isPhoneLandscape ? .planning : nil,
+                    showsColumnEmptyStates: showsColumnEmptyStates,
                     onTaskTap: { handleTaskTap($0) },
                     onDrop: handleDrop
                 )
@@ -92,14 +106,7 @@ struct DashboardView: View {
             BoardBackground(theme: resolvedTheme)
         }
         .overlay {
-            DashboardEmptyStateOverlay(
-                kind: DashboardLogic.emptyStateKind(
-                    hasAnyTask: !allTasks.isEmpty,
-                    columnsAllEmpty: columns.values.allSatisfy(\.isEmpty),
-                    searchText: effectiveSearchText,
-                    hasOtherFilters: hasOtherFilters
-                )
-            )
+            DashboardEmptyStateOverlay(kind: emptyStateKind)
         }
         .navigationTitle("Transit")
         .searchable(text: $searchText)
@@ -186,51 +193,6 @@ struct DashboardView: View {
         #endif
     }
 
-    // MARK: - Toolbar Buttons
-
-    @ViewBuilder
-    private var clearAllButton: some View {
-        if hasAnyFilter {
-            Button {
-                selectedProjectIDs.removeAll()
-                selectedTypes.removeAll()
-                selectedMilestones.removeAll()
-                selectedPriorities.removeAll()
-                searchText = ""
-            } label: {
-                Label("Clear All", systemImage: "xmark.circle.fill")
-            }
-            .accessibilityIdentifier("dashboard.clearAllFilters")
-            .accessibilityLabel("Clear all filters")
-        }
-    }
-
-    private var sortOrderButton: some View {
-        Button {
-            sortOrder = sortOrder == .recent ? .organized : .recent
-        } label: {
-            Label(
-                sortOrder == .recent ? "Recent" : "Organized",
-                systemImage: sortOrder == .recent ? "clock" : "list.bullet"
-            )
-        }
-        .accessibilityIdentifier("dashboard.sortOrder")
-        .accessibilityLabel("Sort order: \(sortOrder == .recent ? "Recent" : "Organized")")
-        .accessibilityHint("Toggles between Recent and Organized sort")
-    }
-
-    private var addButton: some View {
-        Button {
-            handleAddTask()
-        } label: {
-            Label("Add Task", systemImage: "plus")
-        }
-        .accessibilityIdentifier("dashboard.addButton")
-        #if !os(macOS)
-        .keyboardShortcut("n", modifiers: .command)
-        #endif
-    }
-
     // MARK: - Task Tap
 
     private func handleTaskTap(_ task: TransitTask) {
@@ -288,6 +250,56 @@ struct DashboardView: View {
         } catch {
             return false
         }
+    }
+}
+
+// MARK: - Toolbar Buttons
+
+// In an extension (not the struct body) to keep DashboardView under
+// SwiftLint's type_body_length limit.
+extension DashboardView {
+
+    @ViewBuilder
+    private var clearAllButton: some View {
+        if hasAnyFilter {
+            Button {
+                selectedProjectIDs.removeAll()
+                selectedTypes.removeAll()
+                selectedMilestones.removeAll()
+                selectedPriorities.removeAll()
+                searchText = ""
+            } label: {
+                Label("Clear All", systemImage: "xmark.circle.fill")
+            }
+            .accessibilityIdentifier("dashboard.clearAllFilters")
+            .accessibilityLabel("Clear all filters")
+        }
+    }
+
+    private var sortOrderButton: some View {
+        Button {
+            sortOrder = sortOrder == .recent ? .organized : .recent
+        } label: {
+            Label(
+                sortOrder == .recent ? "Recent" : "Organized",
+                systemImage: sortOrder == .recent ? "clock" : "list.bullet"
+            )
+        }
+        .accessibilityIdentifier("dashboard.sortOrder")
+        .accessibilityLabel("Sort order: \(sortOrder == .recent ? "Recent" : "Organized")")
+        .accessibilityHint("Toggles between Recent and Organized sort")
+    }
+
+    private var addButton: some View {
+        Button {
+            handleAddTask()
+        } label: {
+            Label("Add Task", systemImage: "plus")
+        }
+        .accessibilityIdentifier("dashboard.addButton")
+        #if !os(macOS)
+        .keyboardShortcut("n", modifiers: .command)
+        #endif
     }
 }
 
@@ -385,6 +397,17 @@ enum DashboardLogic {
             return .filtered
         }
         return .none
+    }
+
+    /// Whether columns should render their own per-column "No tasks in ..." labels.
+    ///
+    /// The board-level overlay and the per-column labels are mutually exclusive:
+    /// every board-overlay case implies all columns are empty, and the overlay is
+    /// centered over the whole board — directly on top of the middle (Spec) column's
+    /// own centered empty label — so rendering both produces overlapping text.
+    /// [bugfix: spec-column-empty-overlay]
+    static func showsColumnEmptyStates(boardEmptyState: EmptyStateKind) -> Bool {
+        boardEmptyState == .none
     }
 
     /// Testable column builder: groups tasks by column, applies project, type, milestone,

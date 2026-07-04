@@ -4,6 +4,8 @@ struct KanbanBoardView: View {
     let columns: [DashboardColumn: [TransitTask]]
     let visibleCount: Int
     let initialScrollTarget: DashboardColumn?
+    /// See `ColumnView.showsEmptyState`. [bugfix: spec-column-empty-overlay]
+    var showsColumnEmptyStates = true
     let onTaskTap: (TransitTask) -> Void
     var onDrop: ((DashboardColumn, String) -> Bool)?
 
@@ -18,6 +20,7 @@ struct KanbanBoardView: View {
                             ColumnView(
                                 column: column,
                                 tasks: columns[column] ?? [],
+                                showsEmptyState: showsColumnEmptyStates,
                                 onTaskTap: onTaskTap,
                                 onDrop: { uuidString in
                                     onDrop?(column, uuidString) ?? false
