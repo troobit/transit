@@ -17,7 +17,7 @@ final class SyncManager {
 
     /// Matches the @AppStorage key used in SettingsView.
     private static let syncEnabledKey = "syncEnabled"
-    private static let cloudKitContainerID = "iCloud.me.nore.ig.Transit"
+    private static let cloudKitContainerID = "iCloud.rtob.dev.Transit"
 
     private(set) var isSyncEnabled: Bool
 
