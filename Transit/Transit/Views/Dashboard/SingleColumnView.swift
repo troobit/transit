@@ -3,6 +3,8 @@ import SwiftUI
 struct SingleColumnView: View {
     let columns: [DashboardColumn: [TransitTask]]
     @Binding var selectedColumn: DashboardColumn
+    /// See `ColumnView.showsEmptyState`. [bugfix: spec-column-empty-overlay]
+    var showsColumnEmptyState = true
     let onTaskTap: (TransitTask) -> Void
     var onDrop: ((DashboardColumn, String) -> Bool)?
 
@@ -46,6 +48,7 @@ struct SingleColumnView: View {
             ColumnView(
                 column: selectedColumn,
                 tasks: columns[selectedColumn] ?? [],
+                showsEmptyState: showsColumnEmptyState,
                 onTaskTap: onTaskTap,
                 onDrop: { uuidString in
                     onDrop?(selectedColumn, uuidString) ?? false

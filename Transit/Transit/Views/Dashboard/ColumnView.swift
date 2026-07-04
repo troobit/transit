@@ -3,6 +3,11 @@ import SwiftUI
 struct ColumnView: View {
     let column: DashboardColumn
     let tasks: [TransitTask]
+    /// Whether to render the per-column empty label when `tasks` is empty.
+    /// `false` while the board-level empty-state overlay is visible — it is
+    /// centered over the board and would overlap this label (most visibly on
+    /// the middle Spec column). [bugfix: spec-column-empty-overlay]
+    var showsEmptyState = true
     let onTaskTap: (TransitTask) -> Void
     var onDrop: ((String) -> Bool)? // UUID string of dropped task
 
@@ -27,9 +32,11 @@ struct ColumnView: View {
                 .padding(.horizontal, 8)
 
             if tasks.isEmpty {
-                // Per-column empty state [req 20.2]
                 Spacer()
-                EmptyStateView(message: "No tasks in \(column.displayName)")
+                if showsEmptyState {
+                    // Per-column empty state [req 20.2]
+                    EmptyStateView(message: "No tasks in \(column.displayName)")
+                }
                 Spacer()
             } else {
                 ScrollView {
