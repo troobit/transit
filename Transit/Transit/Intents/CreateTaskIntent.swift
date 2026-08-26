@@ -70,8 +70,12 @@ struct CreateTaskIntent: AppIntent {
         input: String,
         taskService: TaskService,
         projectService: ProjectService,
-        milestoneService: MilestoneService? = nil
+        milestoneService: MilestoneService? = nil,
+        persistence: PersistenceAvailability = .shared
     ) async -> String {
+        // Refuse to write while the in-memory fallback container is active [T-1836].
+        if let unavailable = IntentHelpers.fallbackStorageErrorJSON(persistence) { return unavailable }
+
         guard let json = IntentHelpers.parseJSON(input) else {
             return IntentError.invalidInput(hint: "Expected valid JSON object").json
         }
@@ -99,6 +103,14 @@ struct CreateTaskIntent: AppIntent {
         switch IntentHelpers.validateUUIDField("projectId", in: json) {
         case .failure(let error): return error.json
         case .success(let parsed): projectId = parsed
+        }
+        // Reject a present non-string `project` when projectId is absent [T-1453].
+        // Without this guard `as? String` silently drops the malformed value and the
+        // request falls through to the generic missing-project error instead of
+        // surfacing the type mismatch. projectId-takes-precedence is preserved: when a
+        // valid projectId is present the `project` name is ignored regardless of type.
+        if projectId == nil, let rawProject = json["project"], !(rawProject is String) {
+            return IntentError.invalidInput(hint: "project must be a string").json
         }
         let projectName = json["project"] as? String
         let lookupResult = projectService.findProject(id: projectId, name: projectName)
@@ -129,29 +141,38 @@ struct CreateTaskIntent: AppIntent {
                 type: taskType,
                 project: project,
                 metadata: IntentHelpers.stringMetadata(from: json["metadata"]),
-                priority: priority
+                priority: priority,
+                milestone: resolvedMilestone
             )
         } catch {
-            return IntentError.invalidInput(hint: "Task creation failed").json
-        }
-
-        // Assign pre-resolved milestone [req 13.6]
-        // Safety: resolveMilestone already verified the milestone exists and belongs to the
-        // correct project, so setMilestone should only fail on an unexpected persistence error.
-        // On failure, delete the task to avoid orphans [T-558], matching MCP create_task behavior.
-        if let resolvedMilestone {
-            do {
-                try milestoneService?.setMilestone(resolvedMilestone, on: task)
-            } catch {
-                try? taskService.deleteTask(task)
-                return IntentError.internalError(hint: "Failed to assign milestone").json
-            }
+            return mapCreateTaskError(error).json
         }
 
         return buildResponse(task)
     }
 
     // MARK: - Private Helpers
+
+    /// Maps a `createTask` failure onto an intent error code. Milestone attachment and
+    /// task creation now share one save, so this catch also covers what used to be a
+    /// separate `setMilestone` failure. Keep input-shaped service errors on their
+    /// specific codes and everything else (storage, allocator, cancellation) on
+    /// INTERNAL_ERROR, so CLI callers can still tell a bad request from a retryable
+    /// condition [T-1768].
+    private static func mapCreateTaskError(_ error: Swift.Error) -> IntentError {
+        switch error as? TaskService.Error {
+        case .invalidName:
+            .invalidInput(hint: "Task name cannot be empty")
+        case .projectNotFound:
+            .projectNotFound(hint: "The selected project could not be found")
+        case .milestoneProjectMismatch:
+            .milestoneProjectMismatch(hint: "Milestone and task must belong to the same project")
+        case .milestoneNotOpen:
+            .invalidInput(hint: "The selected milestone is no longer open")
+        default:
+            .internalError(hint: "Task creation failed")
+        }
+    }
 
     @MainActor
     private static func buildResponse(_ task: TransitTask) -> String {
@@ -202,28 +223,59 @@ struct CreateTaskIntent: AppIntent {
         }
 
         if let milestoneDisplayId {
-            do {
-                let milestone = try milestoneService.findByDisplayID(milestoneDisplayId)
-                guard milestone.project?.id == project.id else {
-                    return (nil, IntentHelpers.mapMilestoneError(.projectMismatch).json)
-                }
-                return (milestone, nil)
-            } catch let error as MilestoneService.Error {
-                return (nil, IntentHelpers.mapMilestoneError(error).json)
-            } catch {
-                return (nil, IntentError.milestoneNotFound(
-                    hint: "No milestone with displayId \(milestoneDisplayId)"
-                ).json)
+            return resolveMilestone(
+                displayId: milestoneDisplayId, in: project, using: milestoneService
+            )
+        }
+        if let milestoneName {
+            return resolveMilestone(named: milestoneName, in: project, using: milestoneService)
+        }
+        return (nil, nil)
+    }
+
+    @MainActor
+    private static func resolveMilestone(
+        displayId: Int,
+        in project: Project,
+        using milestoneService: MilestoneService
+    ) -> (milestone: Milestone?, error: String?) {
+        do {
+            let milestone = try milestoneService.findByDisplayID(displayId)
+            guard milestone.project?.id == project.id else {
+                return (nil, IntentHelpers.mapMilestoneError(.projectMismatch).json)
             }
-        } else if let milestoneName {
-            guard let milestone = milestoneService.findByName(milestoneName, in: project) else {
+            return (milestone, nil)
+        } catch let error as MilestoneService.Error {
+            return (nil, IntentHelpers.mapMilestoneError(error).json)
+        } catch {
+            return (nil, IntentError.internalError(
+                hint: "Failed to look up milestone: \(error)"
+            ).json)
+        }
+    }
+
+    @MainActor
+    private static func resolveMilestone(
+        named name: String,
+        in project: Project,
+        using milestoneService: MilestoneService
+    ) -> (milestone: Milestone?, error: String?) {
+        do {
+            guard let milestone = try milestoneService.findByName(name, in: project) else {
                 return (nil, IntentError.milestoneNotFound(
-                    hint: "No milestone named '\(milestoneName)' in project '\(project.name)'"
+                    hint: "No milestone named '\(name)' in project '\(project.name)'"
                 ).json)
             }
             return (milestone, nil)
+        } catch MilestoneService.Error.ambiguousName {
+            return (nil, IntentError.ambiguousMilestone(
+                hint: "Multiple milestones named '\(name)' exist in project '\(project.name)'"
+            ).json)
+        } catch {
+            return (nil, IntentError.internalError(
+                hint: "Failed to look up milestone: \(error)"
+            ).json)
         }
-        return (nil, nil)
     }
 
     /// Parses the optional `priority` field. Absent -> `.medium`;
@@ -241,11 +293,20 @@ struct CreateTaskIntent: AppIntent {
     }
 
     private static func validateInput(_ json: [String: Any]) -> IntentError? {
-        guard let name = json["name"] as? String, !name.isEmpty else {
+        guard json["name"] != nil else {
             return .invalidInput(hint: "Missing required field: name")
         }
-        guard let typeString = json["type"] as? String else {
+        guard let name = json["name"] as? String else {
+            return .invalidInput(hint: "name must be a string")
+        }
+        guard !name.isEmpty else {
+            return .invalidInput(hint: "Missing required field: name")
+        }
+        guard json["type"] != nil else {
             return .invalidInput(hint: "Missing required field: type")
+        }
+        guard let typeString = json["type"] as? String else {
+            return .invalidInput(hint: "type must be a string")
         }
         guard TaskType(rawValue: typeString) != nil else {
             return .invalidType(hint: "Unknown type: \(typeString)")
@@ -254,6 +315,11 @@ struct CreateTaskIntent: AppIntent {
         // present-but-wrong-type values, making a malformed request look successful. [T-1192]
         if let rawDescription = json["description"], rawDescription as? String == nil {
             return .invalidInput(hint: "description must be a string")
+        }
+        // A present metadata value must be an object. Keep the distinction from omission so
+        // malformed values cannot be silently converted to nil by stringMetadata [T-1991].
+        if let rawMetadata = json["metadata"], !IntentHelpers.isMetadataObject(rawMetadata) {
+            return .invalidInput(hint: "metadata must be an object")
         }
         return nil
     }

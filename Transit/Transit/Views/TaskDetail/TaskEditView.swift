@@ -16,13 +16,23 @@ struct TaskEditView: View {
     @State private var selectedType: TaskType = .feature
     @State private var selectedPriority: TaskPriority = .medium
     @State private var selectedStatus: TaskStatus = .idea
-    @State private var selectedProjectID: UUID?
+    @State var selectedProjectID: UUID?
     @State private var selectedMilestone: Milestone?
     @State private var metadata: [String: String] = [:]
     @State private var selectedDetent: PresentationDetent = .large
     @State private var errorMessage: String?
 
-    private var selectedProject: Project? {
+    /// The task's values when the editor loaded. Diffing the form against this
+    /// baseline is what tells "the user set this" apart from "this is merely
+    /// what was loaded", so a save writes only the fields the user touched
+    /// (T-1798). `nil` until `loadTask()` runs.
+    @State private var originalSnapshot: TaskEditSnapshot?
+
+    /// Set when a save finds fields that both the user and an external writer
+    /// changed. Presence drives the conflict alert.
+    @State private var pendingConflict: TaskEditMerge?
+
+    var selectedProject: Project? {
         guard let id = selectedProjectID else { return nil }
         return projects.first { $0.id == id }
     }
@@ -36,7 +46,7 @@ struct TaskEditView: View {
     }
 
     private var canSave: Bool {
-        !name.trimmedForFormInput().isEmpty && selectedProjectID != nil
+        !name.trimmedForFormInput().isEmpty && projectSelectionState.isResolved
     }
 
     var body: some View {
@@ -52,12 +62,19 @@ struct TaskEditView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+        .taskEditConflictAlert(
+            conflict: $pendingConflict,
+            keepMine: { save(consentingTo: $0) },
+            useTheirs: { adoptLiveValues(for: $0) }
+        )
     }
+}
 
-    // MARK: - iOS Layout
+// MARK: - iOS Layout
 
-    #if os(iOS)
-    private var iOSForm: some View {
+#if os(iOS)
+extension TaskEditView {
+    fileprivate var iOSForm: some View {
         Form {
             iOSFieldsSection
 
@@ -89,7 +106,7 @@ struct TaskEditView: View {
         .onAppear { loadTask() }
     }
 
-    private var iOSFieldsSection: some View {
+    fileprivate var iOSFieldsSection: some View {
         Section {
             TextField("Name", text: $name)
 
@@ -114,10 +131,12 @@ struct TaskEditView: View {
                     .tag(Optional(project.id))
                 }
             }
-            .onChange(of: selectedProjectID) { oldValue, _ in
-                guard oldValue != nil else { return }
+            .onChange(of: selectedProjectID) { oldValue, newValue in
+                guard oldValue != nil, newValue != task.project?.id else { return }
                 selectedMilestone = nil
             }
+
+            projectSelectionRecovery
 
             Picker("Milestone", selection: $selectedMilestone.milestoneID(from: availableMilestones)) {
                 Text("None").tag(nil as UUID?)
@@ -128,7 +147,7 @@ struct TaskEditView: View {
         }
     }
 
-    private var iOSStatusSection: some View {
+    fileprivate var iOSStatusSection: some View {
         Section {
             Picker("Status", selection: $selectedStatus) {
                 ForEach(TaskStatus.allCases, id: \.self) { status in
@@ -137,14 +156,16 @@ struct TaskEditView: View {
             }
         }
     }
-    #endif
+}
+#endif
 
-    // MARK: - macOS Layout
+// MARK: - macOS Layout
 
-    #if os(macOS)
-    private static let labelWidth: CGFloat = 90
+#if os(macOS)
+extension TaskEditView {
+    static let labelWidth: CGFloat = 90
 
-    private var macOSForm: some View {
+    fileprivate var macOSForm: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
                 LiquidGlassSection(title: "Details") {
@@ -192,11 +213,13 @@ struct TaskEditView: View {
                             .labelsHidden()
                             .pickerStyle(.menu)
                             .fixedSize()
-                            .onChange(of: selectedProjectID) { oldValue, _ in
-                                guard oldValue != nil else { return }
+                            .onChange(of: selectedProjectID) { oldValue, newValue in
+                                guard oldValue != nil, newValue != task.project?.id else { return }
                                 selectedMilestone = nil
                             }
                         }
+
+                        macOSProjectSelectionRecovery
 
                         FormRow("Milestone", labelWidth: Self.labelWidth) {
                             Picker("", selection: $selectedMilestone.milestoneID(from: availableMilestones)) {
@@ -262,34 +285,22 @@ struct TaskEditView: View {
         }
         .onAppear { loadTask() }
     }
-    #endif
-
 }
+#endif
 
 // MARK: - Data Loading & Actions
 
 extension TaskEditView {
 
-    static func availableMilestones(
-        project: Project?,
-        selectedMilestone: Milestone?,
-        milestoneService: MilestoneService
-    ) -> [Milestone] {
-        guard let project else { return [] }
-        var milestones = milestoneService.milestonesForProject(project, status: .open)
-
-        guard let selectedMilestone, selectedMilestone.project?.id == project.id else {
-            return milestones
-        }
-
-        if milestones.contains(where: { $0.id == selectedMilestone.id }) == false {
-            milestones.append(selectedMilestone)
-        }
-
-        return milestones
-    }
-
+    /// Copies the task into the form and records the baseline the save-time
+    /// merge diffs against.
+    ///
+    /// Runs once. A second `onAppear` — returning from a pushed screen, for
+    /// instance — must not discard in-flight edits or reset the baseline, which
+    /// would make every field look untouched again.
     fileprivate func loadTask() {
+        guard originalSnapshot == nil else { return }
+
         name = task.name
         taskDescription = task.taskDescription ?? ""
         selectedType = task.type
@@ -298,53 +309,92 @@ extension TaskEditView {
         selectedProjectID = task.project?.id
         selectedMilestone = task.milestone
         metadata = task.metadata
+        originalSnapshot = TaskEditSnapshot(task: task)
     }
 
-    fileprivate func save() {
-        let trimmedName = name.trimmedForFormInput()
-        guard !trimmedName.isEmpty else { return }
+    fileprivate func editedSnapshot() -> TaskEditSnapshot {
+        TaskEditSnapshot(
+            name: name,
+            description: taskDescription,
+            type: selectedType,
+            priority: selectedPriority,
+            status: selectedStatus,
+            projectID: selectedProjectID,
+            milestoneID: selectedMilestone?.id,
+            metadata: metadata
+        )
+    }
 
-        let trimmedDesc = taskDescription.trimmedForFormInput()
+    fileprivate func currentMerge() -> TaskEditMerge? {
+        guard let originalSnapshot else { return nil }
+        return TaskEditMerge(
+            original: originalSnapshot,
+            edited: editedSnapshot(),
+            live: TaskEditSnapshot(task: task)
+        )
+    }
 
+    /// Saves only when any conflict consent still matches the shown values.
+    fileprivate func save(consentingTo shownConflict: TaskEditMerge? = nil) {
+        guard let merge = currentMerge(), !merge.edited.name.isEmpty else { return }
+        guard projectSelectionState.isResolved, let project = selectedProject else {
+            errorMessage = projectSelectionState.errorMessage
+            return
+        }
+        guard merge.hasChanges else {
+            dismissAll()
+            return
+        }
+
+        if merge.hasConflicts {
+            guard let shownConflict, merge.hasSameConflictSnapshot(as: shownConflict) else {
+                presentEditConflict(merge, in: $pendingConflict, replacingShownAlert: shownConflict != nil)
+                return
+            }
+        }
+
+        pendingConflict = nil
         do {
-            // All mutations use save: false to defer persistence.
-            // A single modelContext.save() at the end makes the operation atomic —
-            // either everything persists or everything rolls back.
-
-            // Update project if changed — clears milestone via Decision 6
-            if let newProjectID = selectedProjectID, task.project?.id != newProjectID,
-               let newProject = projects.first(where: { $0.id == newProjectID }) {
-                try taskService.changeProject(task: task, to: newProject, save: false)
+            try modelContext.saveOrRollback {
+                let applier = TaskEditApplier(taskService: taskService, milestoneService: milestoneService)
+                try applier.apply(
+                    merge,
+                    edited: merge.edited,
+                    to: task,
+                    project: project,
+                    milestone: selectedMilestone
+                )
             }
-
-            // Apply field mutations through TaskService for validation.
-            // Uses save: false to defer persistence until the atomic save below.
-            // clearDescription disambiguates "user emptied the field" from
-            // "no change requested" so an existing description can be removed (T-854).
-            try taskService.updateTask(
-                task,
-                name: trimmedName,
-                description: trimmedDesc.isEmpty ? nil : trimmedDesc,
-                clearDescription: trimmedDesc.isEmpty,
-                type: selectedType,
-                metadata: metadata,
-                priority: selectedPriority,
-                save: false
-            )
-
-            // Update milestone via service for validation
-            try milestoneService.setMilestone(selectedMilestone, on: task, save: false)
-
-            // Status change goes through TaskService for side effects
-            if selectedStatus != task.status {
-                try taskService.updateStatus(task: task, to: selectedStatus, save: false)
-            }
-
-            try modelContext.save()
             dismissAll()
         } catch {
-            modelContext.safeRollback()
             errorMessage = "Could not save task. Please try again."
         }
+    }
+
+    fileprivate func adoptLiveValues(for shownConflict: TaskEditMerge) {
+        guard let merge = currentMerge() else { return }
+        guard !merge.hasConflicts || merge.hasSameConflictSnapshot(as: shownConflict) else {
+            presentEditConflict(merge, in: $pendingConflict, replacingShownAlert: true)
+            return
+        }
+
+        let rebased = merge.rebasedEdited
+        // The rebased ID can only originate from the edited selection or live
+        // task, and is dropped when it does not belong to the rebased project.
+        let rebasedMilestone = Self.rebasedMilestone(
+            milestoneID: rebased.milestoneID,
+            projectID: rebased.projectID,
+            candidates: [selectedMilestone, task.milestone]
+        )
+        name = rebased.name
+        taskDescription = rebased.description
+        selectedType = rebased.type
+        selectedPriority = rebased.priority
+        selectedStatus = rebased.status
+        selectedProjectID = rebased.projectID
+        selectedMilestone = rebasedMilestone
+        metadata = rebased.metadata
+        originalSnapshot = merge.live
+        pendingConflict = nil
     }
 }

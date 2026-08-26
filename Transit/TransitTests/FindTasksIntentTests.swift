@@ -45,7 +45,8 @@ struct FindTasksIntentTests {
     }
 
     private func makeEnv() throws -> TestEnv {
-        let context = try TestModelContainer.newContext()
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let store = InMemoryCounterStore()
         let allocator = DisplayIDAllocator(store: store)
         return TestEnv(
@@ -291,11 +292,12 @@ struct FindTasksIntentTests {
         #expect(result.isEmpty)
     }
 
-    @Test func executeThrowsInvalidDateWhenCustomRangeIsInverted() throws {
+    @Test func executeThrowsExactInvalidDateForInvertedCompletionRange() throws {
         let env = try makeEnv()
         let today = Calendar.current.startOfDay(for: .now)
         let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: today)!
-        #expect(throws: VisualIntentError.self) {
+
+        do {
             _ = try FindTasksIntent.execute(
                 filters: makeFindFilters(
                     completionDateFilter: .customRange,
@@ -304,6 +306,29 @@ struct FindTasksIntentTests {
                 ),
                 taskService: env.taskService
             )
+            Issue.record("Expected an inverted completion range to throw")
+        } catch let error as VisualIntentError {
+            #expect(error == .invalidDate("completionDate from date must be before to date"))
+        }
+    }
+
+    @Test func executeThrowsExactInvalidDateForInvertedLastStatusChangeRange() throws {
+        let env = try makeEnv()
+        let today = Calendar.current.startOfDay(for: .now)
+        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: today)!
+
+        do {
+            _ = try FindTasksIntent.execute(
+                filters: makeFindFilters(
+                    lastStatusChangeDateFilter: .customRange,
+                    lastStatusChangeFromDate: tomorrow,
+                    lastStatusChangeToDate: today
+                ),
+                taskService: env.taskService
+            )
+            Issue.record("Expected an inverted last-status-change range to throw")
+        } catch let error as VisualIntentError {
+            #expect(error == .invalidDate("lastStatusChangeDate from date must be before to date"))
         }
     }
 }

@@ -9,7 +9,8 @@ struct MilestoneServiceLookupTests {
     // MARK: - Helpers
 
     private func makeService() throws -> (MilestoneService, ModelContext) {
-        let context = try TestModelContainer.newContext()
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let store = InMemoryCounterStore()
         let allocator = DisplayIDAllocator(store: store)
         let service = MilestoneService(modelContext: context, displayIDAllocator: allocator)
@@ -85,14 +86,14 @@ struct MilestoneServiceLookupTests {
         let project = makeProject(in: context)
         _ = try await service.createMilestone(name: "v1.0", description: nil, project: project)
 
-        let found = service.findByName("V1.0", in: project)
+        let found = try service.findByName("V1.0", in: project)
         #expect(found?.name == "v1.0")
     }
 
     @Test func findByNameReturnsNilWhenNotFound() throws {
         let (service, context) = try makeService()
         let project = makeProject(in: context)
-        #expect(service.findByName("nonexistent", in: project) == nil)
+        #expect(try service.findByName("nonexistent", in: project) == nil)
     }
 
     // MARK: - milestonesForProject
@@ -104,8 +105,8 @@ struct MilestoneServiceLookupTests {
         let done = try await service.createMilestone(name: "v2.0", description: nil, project: project)
         try service.updateStatus(done, to: .done)
 
-        #expect(service.milestonesForProject(project).count == 2)
-        let openOnly = service.milestonesForProject(project, status: .open)
+        #expect(try service.milestonesForProject(project).count == 2)
+        let openOnly = try service.milestonesForProject(project, status: .open)
         #expect(openOnly.count == 1)
         #expect(openOnly.first?.name == "v1.0")
     }
@@ -117,8 +118,8 @@ struct MilestoneServiceLookupTests {
         let project = makeProject(in: context)
         _ = try await service.createMilestone(name: "v1.0", description: nil, project: project)
 
-        #expect(service.milestoneNameExists("V1.0", in: project))
-        #expect(!service.milestoneNameExists("v2.0", in: project))
+        #expect(try service.milestoneNameExists("V1.0", in: project))
+        #expect(try !service.milestoneNameExists("v2.0", in: project))
     }
 
     @Test func milestoneNameExistsExcludesSpecifiedID() async throws {
@@ -126,6 +127,6 @@ struct MilestoneServiceLookupTests {
         let project = makeProject(in: context)
         let milestone = try await service.createMilestone(name: "v1.0", description: nil, project: project)
 
-        #expect(!service.milestoneNameExists("v1.0", in: project, excluding: milestone.id))
+        #expect(try !service.milestoneNameExists("v1.0", in: project, excluding: milestone.id))
     }
 }

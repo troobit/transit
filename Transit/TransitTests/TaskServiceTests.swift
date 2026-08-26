@@ -10,7 +10,8 @@ struct TaskServiceTests {
     // MARK: - Helpers
 
     private func makeService() throws -> (TaskService, ModelContext) {
-        let context = try TestModelContainer.newContext()
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let store = InMemoryCounterStore()
         let allocator = DisplayIDAllocator(store: store)
         let service = TaskService(modelContext: context, displayIDAllocator: allocator)
@@ -226,10 +227,10 @@ struct TaskServiceTests {
             isStoredInMemoryOnly: true,
             cloudKitDatabase: .none
         )
-        let container = try ModelContainer(for: schema, configurations: [config])
+        let testContainer = try TestModelContainer(schema: schema, configurations: [config])
 
         // Use container.mainContext for the service — this is the fix
-        let context = container.mainContext
+        let context = testContainer.container.mainContext
         let store = InMemoryCounterStore()
         let allocator = DisplayIDAllocator(store: store)
         let service = TaskService(modelContext: context, displayIDAllocator: allocator)
@@ -248,7 +249,7 @@ struct TaskServiceTests {
         try service.updateStatus(task: task, to: .inProgress)
 
         // Verify the change persisted by re-fetching from a fresh context
-        let verifyContext = ModelContext(container)
+        let verifyContext = ModelContext(testContainer.container)
         let taskID = task.id
         let descriptor = FetchDescriptor<TransitTask>(
             predicate: #Predicate { $0.id == taskID }
@@ -267,7 +268,7 @@ struct TaskServiceTests {
             name: "Task", description: nil, type: .feature, project: project
         )
 
-        try service.updateStatus(
+        let returnedComment = try service.updateStatus(
             task: task,
             to: .planning,
             comment: "Moving to planning",
@@ -277,9 +278,12 @@ struct TaskServiceTests {
 
         #expect(task.status == .planning)
         let comments = try commentService.fetchComments(for: task.id)
+        let persistedComment = try #require(comments.first)
+        let exactReturnedComment = try #require(returnedComment)
         #expect(comments.count == 1)
-        #expect(comments.first?.content == "Moving to planning")
-        #expect(comments.first?.authorName == "Agent")
+        #expect(persistedComment.id == exactReturnedComment.id)
+        #expect(persistedComment.content == "Moving to planning")
+        #expect(persistedComment.authorName == "Agent")
     }
 
     @Test func updateStatusWithCommentSetsIsAgentTrue() async throws {

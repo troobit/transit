@@ -5,15 +5,39 @@ import SwiftData
 // swiftlint:disable file_length
 
 @MainActor
+protocol MilestoneDisplayIDFinding {
+    func findByDisplayID(_ displayId: Int) throws -> Milestone
+}
+
+extension MilestoneService: MilestoneDisplayIDFinding {}
+
+@MainActor
 // swiftlint:disable:next type_body_length
 final class MCPToolHandler {
 
     private let taskService: TaskService
+    private let taskFetcher: any TaskFetching
     private let projectService: ProjectService
     private let commentService: CommentService
+    private let commentFetcher: any CommentFetching
     private let milestoneService: MilestoneService
+    private let milestoneFetcher: any MilestoneFetching
+    private let milestoneDisplayIDFinder: any MilestoneDisplayIDFinding
     private let maintenanceService: DisplayIDMaintenanceService
     private let settings: MCPSettings
+    private let persistence: PersistenceAvailability
+
+    /// Tools that only read.
+    private static let readOnlyToolNames: Set<String> = [
+        "query_tasks", "query_milestones", "get_projects", "scan_duplicate_display_ids"
+    ]
+
+    /// Tools blocked while fallback storage is active. Derived by subtracting the read-only
+    /// allow-list from the full tool list, so a newly added tool is treated as mutating
+    /// (fails safe) without a second edit here [T-1818].
+    private static let mutatingToolNames: Set<String> = Set(
+        MCPToolDefinitions.tools(includingMaintenance: true).map(\.name)
+    ).subtracting(readOnlyToolNames)
 
     init(
         taskService: TaskService,
@@ -21,20 +45,41 @@ final class MCPToolHandler {
         commentService: CommentService,
         milestoneService: MilestoneService,
         maintenanceService: DisplayIDMaintenanceService,
-        settings: MCPSettings
+        settings: MCPSettings,
+        persistence: PersistenceAvailability = .shared,
+        taskFetcher: (any TaskFetching)? = nil,
+        commentFetcher: (any CommentFetching)? = nil,
+        milestoneFetcher: (any MilestoneFetching)? = nil,
+        milestoneDisplayIDFinder: (any MilestoneDisplayIDFinding)? = nil
     ) {
         self.taskService = taskService
+        self.taskFetcher = taskFetcher ?? taskService
         self.projectService = projectService
         self.commentService = commentService
+        self.commentFetcher = commentFetcher ?? commentService
         self.milestoneService = milestoneService
+        self.milestoneFetcher = milestoneFetcher ?? milestoneService
+        self.milestoneDisplayIDFinder = milestoneDisplayIDFinder ?? milestoneService
         self.maintenanceService = maintenanceService
         self.settings = settings
+        self.persistence = persistence
     }
 
     // MARK: - JSON-RPC Dispatch
 
     /// Returns `nil` for JSON-RPC notifications (no response required).
     func handle(_ request: JSONRPCRequest) async -> JSONRPCResponse? {
+        // MCP 2025-03-26 requires a present request id to be a string or
+        // integer. `JSONRPCRequest` preserves presence separately because an
+        // omitted id is a notification while an explicit null is invalid.
+        guard request.isNotification || request.id != nil else {
+            return JSONRPCResponse.error(
+                id: nil,
+                code: JSONRPCErrorCode.invalidRequest,
+                message: "Invalid Request: id must be a string or integer"
+            )
+        }
+
         // JSON-RPC 2.0 §4.2/§5: reject non-"2.0" with -32600, even on notification-shaped envelopes (T-1106).
         guard request.jsonrpc == "2.0" else {
             return JSONRPCResponse.error(
@@ -44,42 +89,119 @@ final class MCPToolHandler {
             )
         }
 
-        // Notifications omit the `id` member entirely (per JSON-RPC 2.0 §4.1).
-        // An explicit `"id": null` is a regular request and must receive a
-        // response with `id: null`, so we rely on the parsed notification
-        // flag rather than `request.id == nil`.
-        if request.isNotification {
-            return nil
-        }
-
+        let response: JSONRPCResponse
         switch request.method {
         case "initialize":
-            return handleInitialize(id: request.id)
+            response = handleInitialize(id: request.id, params: request.params)
         case "ping":
-            return JSONRPCResponse.success(id: request.id, result: EmptyResult())
+            response = JSONRPCResponse.success(id: request.id, result: EmptyResult())
         case "tools/list":
-            return handleToolsList(id: request.id)
+            response = handleToolsList(id: request.id)
         case "tools/call":
-            return await handleToolCall(id: request.id, params: request.params)
+            response = await handleToolCall(id: request.id, params: request.params)
         default:
-            return JSONRPCResponse.error(
+            response = JSONRPCResponse.error(
                 id: request.id,
                 code: JSONRPCErrorCode.methodNotFound,
                 message: "Unknown method: \(request.method)"
             )
         }
+
+        // Notifications are method calls whose results are intentionally
+        // discarded, not calls that should be skipped. This matters for
+        // state-changing tools/call notifications inside a JSON-RPC batch.
+        return request.isNotification ? nil : response
     }
 
     // MARK: - Initialize
 
-    private func handleInitialize(id: JSONRPCId?) -> JSONRPCResponse {
+    private static let latestSupportedProtocolVersion = "2025-03-26"
+    private static let supportedProtocolVersions: Set<String> = [latestSupportedProtocolVersion]
+
+    private struct InvalidInitializeParams: Error {
+        let message: String
+    }
+
+    private func handleInitialize(id: JSONRPCId?, params: AnyCodable?) -> JSONRPCResponse {
+        guard let params else {
+            return invalidInitializeParams(id: id, message: "Missing initialize params")
+        }
+        guard let dict = params.value as? [String: Any] else {
+            return invalidInitializeParams(id: id, message: "Initialize params must be an object")
+        }
+
+        let requestedProtocolVersion: String
+        do {
+            requestedProtocolVersion = try initializeProtocolVersion(in: dict)
+            try validateInitializeCapabilities(in: dict)
+            try validateInitializeClientInfo(in: dict)
+        } catch {
+            return invalidInitializeParams(id: id, message: error.message)
+        }
+
+        let protocolVersion = Self.supportedProtocolVersions.contains(requestedProtocolVersion)
+            ? requestedProtocolVersion
+            : Self.latestSupportedProtocolVersion
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         let result = MCPInitializeResult(
-            protocolVersion: "2025-03-26",
+            protocolVersion: protocolVersion,
             capabilities: MCPServerCapabilities(tools: MCPToolsCapability()),
             serverInfo: MCPServerInfo(name: "transit", version: version)
         )
         return JSONRPCResponse.success(id: id, result: result)
+    }
+
+    private func initializeProtocolVersion(
+        in params: [String: Any]
+    ) throws(InvalidInitializeParams) -> String {
+        guard params["protocolVersion"] != nil else {
+            throw InvalidInitializeParams(message: "Missing protocolVersion")
+        }
+        guard let protocolVersion = params["protocolVersion"] as? String else {
+            throw InvalidInitializeParams(message: "protocolVersion must be a string")
+        }
+        return protocolVersion
+    }
+
+    private func validateInitializeCapabilities(
+        in params: [String: Any]
+    ) throws(InvalidInitializeParams) {
+        guard params["capabilities"] != nil else {
+            throw InvalidInitializeParams(message: "Missing capabilities")
+        }
+        guard params["capabilities"] is [String: Any] else {
+            throw InvalidInitializeParams(message: "capabilities must be an object")
+        }
+    }
+
+    private func validateInitializeClientInfo(
+        in params: [String: Any]
+    ) throws(InvalidInitializeParams) {
+        guard params["clientInfo"] != nil else {
+            throw InvalidInitializeParams(message: "Missing clientInfo")
+        }
+        guard let clientInfo = params["clientInfo"] as? [String: Any] else {
+            throw InvalidInitializeParams(message: "clientInfo must be an object")
+        }
+        guard clientInfo["name"] != nil else {
+            throw InvalidInitializeParams(message: "Missing clientInfo.name")
+        }
+        guard clientInfo["name"] is String else {
+            throw InvalidInitializeParams(message: "clientInfo.name must be a string")
+        }
+        guard clientInfo["version"] != nil else {
+            throw InvalidInitializeParams(message: "Missing clientInfo.version")
+        }
+        guard clientInfo["version"] is String else {
+            throw InvalidInitializeParams(message: "clientInfo.version must be a string")
+        }
+        if clientInfo["title"] != nil, !(clientInfo["title"] is String) {
+            throw InvalidInitializeParams(message: "clientInfo.title must be a string")
+        }
+    }
+
+    private func invalidInitializeParams(id: JSONRPCId?, message: String) -> JSONRPCResponse {
+        JSONRPCResponse.error(id: id, code: JSONRPCErrorCode.invalidParams, message: message)
     }
 
     // MARK: - Tools List
@@ -116,12 +238,25 @@ final class MCPToolHandler {
         }
 
         // Gate maintenance tools behind the settings toggle. Distinct message so
-        // callers can tell a disabled tool from an unknown one (AC 5.5).
+        // callers can tell a disabled tool from an unknown one (AC 5.5). The
+        // outer tools/call method is supported; only its tool-name parameter is
+        // invalid under the negotiated MCP protocol contract.
         if MCPToolDefinitions.maintenanceToolNames.contains(name), !settings.maintenanceToolsEnabled {
             return JSONRPCResponse.error(
                 id: id,
-                code: JSONRPCErrorCode.methodNotFound,
+                code: JSONRPCErrorCode.invalidParams,
                 message: "Tool '\(name)' is disabled. Enable maintenance tools in Transit Settings."
+            )
+        }
+
+        // Reject mutations while Transit is running on the in-memory fallback container. The
+        // write would look successful and then vanish on restart, and an MCP client never sees
+        // the app's degraded-storage alert, so success is indistinguishable from durable
+        // persistence [T-1818]. Reads stay available: they cannot lose data, and every follow-up
+        // action that could act on a stale read is blocked by this same gate.
+        if Self.mutatingToolNames.contains(name), persistence.isFallbackStorageActive {
+            return JSONRPCResponse.success(
+                id: id, result: errorResult(PersistenceAvailability.unavailableHint)
             )
         }
 
@@ -154,7 +289,7 @@ final class MCPToolHandler {
         default:
             return JSONRPCResponse.error(
                 id: id,
-                code: JSONRPCErrorCode.methodNotFound,
+                code: JSONRPCErrorCode.invalidParams,
                 message: "Unknown tool: \(name)"
             )
         }
@@ -186,15 +321,25 @@ final class MCPToolHandler {
 
     // swiftlint:disable:next cyclomatic_complexity function_body_length
     private func handleCreateTask(_ args: [String: Any]) async -> MCPToolResult {
-        guard let name = args["name"] as? String, !name.isEmpty else {
-            return errorResult("Missing required argument: name")
+        let name: String
+        switch requiredString(args, key: "name") {
+        case .success(let value): name = value
+        case .failure(.message(let message)): return errorResult(message)
+        }
+        guard args["type"] != nil else {
+            return errorResult("Missing required argument: type")
         }
         guard let typeRaw = args["type"] as? String else {
-            return errorResult("Missing required argument: type")
+            return errorResult("type must be a string")
         }
         guard let taskType = TaskType(rawValue: typeRaw) else {
             let valid = TaskType.allCases.map(\.rawValue).joined(separator: ", ")
             return errorResult("Invalid type: \(typeRaw). Must be one of: \(valid)")
+        }
+        // A present metadata value must be an object. Keep the distinction from omission so
+        // malformed values cannot be silently converted to nil by stringMetadata [T-1991].
+        if let rawMetadata = args["metadata"], !IntentHelpers.isMetadataObject(rawMetadata) {
+            return errorResult("metadata must be an object")
         }
 
         // Priority is optional and defaults to medium. A present-but-invalid value
@@ -219,6 +364,14 @@ final class MCPToolHandler {
         switch parseProjectIdArgument(args) {
         case .failure(.message(let message)): return errorResult(message)
         case .success(let parsed): projectId = parsed
+        }
+        // Reject a present non-string `project` when projectId is absent [T-1453].
+        // Without this guard `as? String` silently drops the malformed value and the
+        // request falls through to the generic missing-project error instead of
+        // surfacing the type mismatch. projectId-takes-precedence is preserved: when a
+        // valid projectId is present the `project` name is ignored regardless of type.
+        if projectId == nil, let rawProject = args["project"], !(rawProject is String) {
+            return errorResult("project must be a string")
         }
         let projectName = args["project"] as? String
         let project: Project
@@ -257,10 +410,18 @@ final class MCPToolHandler {
             guard let milestoneName = args["milestone"] as? String else {
                 return errorResult("milestone must be a string")
             }
-            guard let milestone = milestoneService.findByName(milestoneName, in: project) else {
-                return errorResult("No milestone named '\(milestoneName)' in project '\(project.name)'")
+            do {
+                guard let milestone = try milestoneService.findByName(milestoneName, in: project) else {
+                    return errorResult("No milestone named '\(milestoneName)' in project '\(project.name)'")
+                }
+                resolvedMilestone = milestone
+            } catch MilestoneService.Error.ambiguousName {
+                return errorResult(
+                    "Multiple milestones named '\(milestoneName)' exist in project '\(project.name)'"
+                )
+            } catch {
+                return errorResult("Failed to look up milestone: \(error)")
             }
-            resolvedMilestone = milestone
         }
 
         // Reject non-string description: as? String silently drops
@@ -277,20 +438,13 @@ final class MCPToolHandler {
                 type: taskType,
                 project: project,
                 metadata: IntentHelpers.stringMetadata(from: args["metadata"]),
-                priority: priority
+                priority: priority,
+                milestone: resolvedMilestone
             )
+        } catch TaskService.Error.milestoneNotOpen {
+            return errorResult("The selected milestone is no longer open")
         } catch {
             return errorResult("Task creation failed: \(error)")
-        }
-
-        if let milestone = resolvedMilestone {
-            do {
-                try milestoneService.setMilestone(milestone, on: task)
-            } catch {
-                // Pre-validation should prevent this, but clean up the task on unexpected failures.
-                try? taskService.deleteTask(task)
-                return errorResult("Failed to set milestone: \(error)")
-            }
         }
 
         var response: [String: Any] = [
@@ -317,8 +471,14 @@ final class MCPToolHandler {
     // MARK: - update_task_status
 
     private func handleUpdateStatus(_ args: [String: Any]) -> MCPToolResult {
-        guard let statusString = args["status"] as? String else {
+        // When the "status" argument is present it MUST be a string — a non-string
+        // value would otherwise be silently dropped by `as? String` and misreported
+        // as missing. Reject it before any mutation, like the milestone paths [T-1544].
+        guard args["status"] != nil else {
             return errorResult("Missing required argument: status")
+        }
+        guard let statusString = args["status"] as? String else {
+            return errorResult("status must be a string")
         }
         guard let newStatus = TaskStatus(rawValue: statusString) else {
             let valid = TaskStatus.allCases.map(\.rawValue).joined(separator: ", ")
@@ -331,14 +491,9 @@ final class MCPToolHandler {
         }
 
         let task: TransitTask
-        do {
-            task = try taskService.resolveTask(from: args)
-        } catch TaskService.Error.invalidIdentifier(let field) {
-            // Reject malformed identifiers with a field-specific message
-            // instead of returning the generic not-found error. [T-808]
-            return errorResult(IntentHelpers.invalidIdentifierHint(for: field))
-        } catch {
-            return errorResult("Provide either displayId (integer) or taskId (UUID string)")
+        switch resolveTaskArgument(args) {
+        case .success(let resolved): task = resolved
+        case .failure(.message(let message)): return errorResult(message)
         }
 
         // Reject non-string comment/authorName: as? String silently drops
@@ -351,14 +506,14 @@ final class MCPToolHandler {
         }
         let commentText = args["comment"] as? String
         let commentAuthor = args["authorName"] as? String
-        let (commentError, hasComment) = validateCommentArgs(comment: commentText, author: commentAuthor)
-        if let commentError {
+        if let commentError = validateCommentArgs(comment: commentText, author: commentAuthor) {
             return commentError
         }
 
         let previousStatus = task.statusRawValue
+        let createdComment: Comment?
         do {
-            try taskService.updateStatus(
+            createdComment = try taskService.updateStatus(
                 task: task, to: newStatus,
                 comment: commentText, commentAuthor: commentAuthor, commentService: commentService
             )
@@ -367,7 +522,7 @@ final class MCPToolHandler {
         }
 
         var response = statusResponse(task: task, previousStatus: previousStatus, newStatus: newStatus)
-        appendCommentDetails(to: &response, taskID: task.id, hasComment: hasComment)
+        response["comment"] = createdComment.map(commentResponse)
         return textResult(IntentHelpers.encodeJSON(response))
     }
 
@@ -386,19 +541,33 @@ final class MCPToolHandler {
         if args["project"] != nil, !(args["project"] is String) {
             return errorResult("project must be a string")
         }
+        // Resolve a valid project ID to an existing project before filtering [T-1783].
         var projectFilter: UUID?
+        var resolvedProject: Project?
         if let pid = parsedProjectId {
-            projectFilter = pid
+            // A valid UUID is still an invalid project filter when no matching
+            // project exists. Resolve it before applying the in-memory filter so
+            // MCP matches the project-name and QueryTasksIntent contracts.
+            switch projectService.findProject(id: pid) {
+            case .success(let found):
+                resolvedProject = found
+                projectFilter = found.id
+            case .failure(let err): return errorResult(IntentHelpers.mapProjectLookupError(err).hint)
+            }
         } else if let name = args["project"] as? String,
                   !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             switch projectService.findProject(id: nil, name: name) {
-            case .success(let found): projectFilter = found.id
+            case .success(let found):
+                resolvedProject = found
+                projectFilter = found.id
             case .failure(let err): return errorResult(IntentHelpers.mapProjectLookupError(err).hint)
             }
         }
 
-        // Resolve milestone filter
-        // Reject non-integer milestoneDisplayId when key is present [T-613]
+        // Validate every remaining filter before resolving a milestone. A no-match or
+        // storage failure must not let a malformed filter look like a valid empty result.
+        // This also preserves validation when displayId would otherwise return early. [T-1608]
+        // Reject non-integer milestoneDisplayId when key is present [T-613].
         if args["milestoneDisplayId"] != nil, IntentHelpers.parseIntValue(args["milestoneDisplayId"]) == nil {
             return errorResult("milestoneDisplayId must be an integer")
         }
@@ -408,41 +577,7 @@ final class MCPToolHandler {
         if args["milestone"] != nil, !(args["milestone"] is String) {
             return errorResult("milestone must be a string")
         }
-        var milestoneFilter: Set<UUID>?
-        if let milestoneDisplayId = IntentHelpers.parseIntValue(args["milestoneDisplayId"]) {
-            do {
-                milestoneFilter = [try milestoneService.findByDisplayID(milestoneDisplayId).id]
-            } catch MilestoneService.Error.duplicateDisplayID {
-                return errorResult("Duplicate milestone identifier detected for displayId \(milestoneDisplayId)")
-            } catch {
-                return textResult(IntentHelpers.encodeJSONArray([]))
-            }
-        } else if let milestoneName = args["milestone"] as? String,
-                  !milestoneName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let projectFilter {
-                // Scoped to a single project — at most one milestone matches
-                if case .success(let project) = projectService.findProject(id: projectFilter),
-                   let milestone = milestoneService.findByName(milestoneName, in: project) {
-                    milestoneFilter = [milestone.id]
-                } else {
-                    return textResult(IntentHelpers.encodeJSONArray([]))
-                }
-            } else {
-                // No project filter — collect ALL milestones with this name across projects
-                let allMilestones = (try? milestoneService.fetchAllMilestones()) ?? []
-                let matchingIds = Set(
-                    allMilestones
-                        .filter { $0.name.localizedCaseInsensitiveCompare(milestoneName) == .orderedSame }
-                        .map(\.id)
-                )
-                if matchingIds.isEmpty {
-                    return textResult(IntentHelpers.encodeJSONArray([]))
-                }
-                milestoneFilter = matchingIds
-            }
-        }
-
-        // Validate enum filters before building MCPQueryFilters [T-732]
+        // Validate enum filters before building MCPQueryFilters [T-732].
         if let error = validateEnumFilter(args, key: "status", type: TaskStatus.self) { return error }
         if let error = validateEnumFilter(args, key: "not_status", type: TaskStatus.self) { return error }
         // type is a single-value filter (schema declares a string enum; read back as
@@ -454,18 +589,75 @@ final class MCPToolHandler {
         if let error = validateEnumFilter(args, key: "priority", type: TaskPriority.self, allowArray: true) {
             return error
         }
-
         // Reject a present-but-non-boolean `unfinished` flag [T-1095]. A plain
         // `as? Bool` would silently coerce "true"/1/null to false, returning
         // done/abandoned tasks even though the caller requested unfinished-only.
         if let unfinishedArg = args["unfinished"], IntentHelpers.parseBoolValue(unfinishedArg) == nil {
             return errorResult("unfinished must be a boolean")
         }
-
         // Reject non-string `search` filter [T-1156]. A present non-string value must not be
         // silently dropped by `as? String`, which would broaden results instead of erroring.
         if args["search"] != nil, !(args["search"] is String) {
             return errorResult("search must be a string")
+        }
+        // Reject non-integer displayId before a milestone no-match or failure can return early [T-634].
+        if args["displayId"] != nil, IntentHelpers.parseIntValue(args["displayId"]) == nil {
+            return errorResult("displayId must be an integer")
+        }
+
+        // Resolve milestone filter.
+        var milestoneFilter: Set<UUID>?
+        if let milestoneDisplayId = IntentHelpers.parseIntValue(args["milestoneDisplayId"]) {
+            do {
+                milestoneFilter = [try milestoneDisplayIDFinder.findByDisplayID(milestoneDisplayId).id]
+            } catch MilestoneService.Error.milestoneNotFound {
+                return textResult(IntentHelpers.encodeJSONArray([]))
+            } catch MilestoneService.Error.duplicateDisplayID {
+                return errorResult("Duplicate milestone identifier detected for displayId \(milestoneDisplayId)")
+            } catch {
+                return errorResult("Failed to look up milestone: \(error)")
+            }
+        } else if let milestoneName = args["milestone"] as? String,
+                  !milestoneName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let projectFilter {
+                // Scoped to a single project — at most one milestone matches.
+                guard let project = resolvedProject else {
+                    return textResult(IntentHelpers.encodeJSONArray([]))
+                }
+                do {
+                    guard let milestone = try milestoneService.findByName(milestoneName, in: project) else {
+                        return textResult(IntentHelpers.encodeJSONArray([]))
+                    }
+                    milestoneFilter = [milestone.id]
+                } catch MilestoneService.Error.ambiguousName {
+                    return errorResult(
+                        "Multiple milestones named '\(milestoneName)' exist in project '\(project.name)'"
+                    )
+                } catch {
+                    return errorResult("Failed to look up milestone: \(error)")
+                }
+            } else {
+                // No project filter — collect ALL milestones with this name across projects.
+                // A storage failure must remain distinct from a valid no-match response. [T-1608]
+                let allMilestones: [Milestone]
+                do {
+                    allMilestones = try milestoneFetcher.fetchAllMilestones()
+                } catch {
+                    return errorResult("Failed to fetch milestones: \(error)")
+                }
+                let matchingIds = Set(
+                    allMilestones
+                        .filter {
+                            MilestoneNamePolicy.normalized($0.name)
+                                == MilestoneNamePolicy.normalized(milestoneName)
+                        }
+                        .map(\.id)
+                )
+                if matchingIds.isEmpty {
+                    return textResult(IntentHelpers.encodeJSONArray([]))
+                }
+                milestoneFilter = matchingIds
+            }
         }
 
         let search = (args["search"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -475,26 +667,27 @@ final class MCPToolHandler {
             milestoneIds: milestoneFilter
         )
 
-        // Single-task lookup by displayId — returns early with detailed response
-        // Reject non-integer displayId when key is present [T-634]
-        if args["displayId"] != nil {
-            guard let displayId = IntentHelpers.parseIntValue(args["displayId"]) else {
-                return errorResult("displayId must be an integer")
-            }
+        // Single-task lookup by displayId — returns early with detailed response.
+        if let displayId = IntentHelpers.parseIntValue(args["displayId"]) {
             return handleDisplayIdLookup(displayId, filters: filters)
         }
 
-        // Full-table query
+        // Full-table query.
         let allTasks: [TransitTask]
         do {
-            allTasks = try taskService.fetchAllTasks()
+            allTasks = try taskFetcher.fetchAllTasks()
         } catch {
             return errorResult("Failed to fetch tasks: \(error)")
         }
 
         let filtered = allTasks.filter { filters.matches($0) }
         let isoFormatter = ISO8601DateFormatter()
-        let results = filtered.map { taskToDict($0, formatter: isoFormatter) }
+        let results: [[String: Any]]
+        do {
+            results = try filtered.map { try taskToDict($0, formatter: isoFormatter) }
+        } catch {
+            return errorResult("Failed to fetch comments: \(error)")
+        }
         return textResult(IntentHelpers.encodeJSONArray(results))
     }
 
@@ -506,6 +699,10 @@ final class MCPToolHandler {
             task = try taskService.findByDisplayID(displayId)
         } catch TaskService.Error.taskNotFound {
             return textResult(IntentHelpers.encodeJSONArray([]))
+        } catch TaskService.Error.duplicateDisplayID {
+            // Name the duplicate explicitly rather than leaking the raw error, so
+            // query_tasks reports it the same way the mutation tools do. [T-1837]
+            return errorResult(duplicateTaskIdentifierMessage(displayId: displayId))
         } catch {
             return errorResult("Lookup failed: \(error)")
         }
@@ -515,7 +712,12 @@ final class MCPToolHandler {
         }
 
         let isoFormatter = ISO8601DateFormatter()
-        let dict = taskToDict(task, formatter: isoFormatter, detailed: true)
+        let dict: [String: Any]
+        do {
+            dict = try taskToDict(task, formatter: isoFormatter, detailed: true)
+        } catch {
+            return errorResult("Failed to fetch comments: \(error)")
+        }
         return textResult(IntentHelpers.encodeJSONArray([dict]))
     }
 
@@ -525,9 +727,12 @@ final class MCPToolHandler {
 
 extension MCPToolHandler {
 
+    // swiftlint:disable:next cyclomatic_complexity
     private func handleCreateMilestone(_ args: [String: Any]) async -> MCPToolResult {
-        guard let name = args["name"] as? String, !name.isEmpty else {
-            return errorResult("Missing required argument: name")
+        let name: String
+        switch requiredString(args, key: "name") {
+        case .success(let value): name = value
+        case .failure(.message(let message)): return errorResult(message)
         }
 
         // Reject malformed or non-string projectId when the key is present
@@ -536,6 +741,12 @@ extension MCPToolHandler {
         switch parseProjectIdArgument(args) {
         case .failure(.message(let message)): return errorResult(message)
         case .success(let parsed): projectId = parsed
+        }
+        // Reject a present non-string `project` when projectId is absent [T-1453].
+        // Mirrors handleCreateTask: a malformed `project` must surface as a type
+        // mismatch rather than being silently dropped by `as? String`.
+        if projectId == nil, let rawProject = args["project"], !(rawProject is String) {
+            return errorResult("project must be a string")
         }
         let projectName = args["project"] as? String
         let project: Project
@@ -652,10 +863,12 @@ extension MCPToolHandler {
             let formatter = ISO8601DateFormatter()
             let dict = milestoneToDict(milestone, formatter: formatter, detailed: true)
             return textResult(IntentHelpers.encodeJSONArray([dict]))
+        } catch MilestoneService.Error.milestoneNotFound {
+            return textResult(IntentHelpers.encodeJSONArray([]))
         } catch MilestoneService.Error.duplicateDisplayID {
             return errorResult("Duplicate milestone identifier detected for displayId \(displayId)")
         } catch {
-            return textResult(IntentHelpers.encodeJSONArray([]))
+            return errorResult("Failed to look up milestone: \(error)")
         }
     }
 
@@ -670,7 +883,13 @@ extension MCPToolHandler {
         // [T-665, T-788].
         switch parseProjectIdArgument(args) {
         case .failure(.message(let message)): return .error(message)
-        case .success(let pid?): return .resolved(pid)
+        case .success(let pid?):
+            switch projectService.findProject(id: pid) {
+            case .success(let project):
+                return .resolved(project.id)
+            case .failure(let error):
+                return .error(IntentHelpers.mapProjectLookupError(error).hint)
+            }
         case .success(nil):
             // Reject non-string `project` filter [T-1116].
             if args["project"] != nil, !(args["project"] is String) {
@@ -730,8 +949,8 @@ extension MCPToolHandler {
     private struct ValidatedMilestoneUpdate {
         let status: MilestoneStatus?
         let name: String?
-        let description: String?
-        var hasChanges: Bool { status != nil || name != nil || description != nil }
+        let description: FieldChange<String>
+        var hasChanges: Bool { status != nil || name != nil || description.isChange }
     }
 
     private enum MilestoneValidation {
@@ -770,26 +989,49 @@ extension MCPToolHandler {
             guard !trimmed.isEmpty else {
                 return .invalid(errorResult("Milestone name cannot be empty"))
             }
-            if let project = milestone.project,
-               milestoneService.milestoneNameExists(trimmed, in: project, excluding: milestone.id) {
-                return .invalid(errorResult("A milestone with this name already exists in the project"))
+            if let conflict = milestoneRenameConflict(trimmed, milestone: milestone) {
+                return .invalid(conflict)
             }
             trimmedName = trimmed
         }
 
         // Validate description. Same reasoning as name: a present-but-non-string
-        // value must be rejected rather than silently dropped [T-1230].
-        var newDescription: String?
+        // value must be rejected rather than silently dropped [T-1230]. An empty
+        // or whitespace-only string is an explicit clear signal that sets the
+        // description back to nil, mirroring update_task's clear semantics [T-1555].
+        let newDescription: FieldChange<String>
         if let rawDescription = args["description"] {
             guard let descriptionString = rawDescription as? String else {
                 return .invalid(errorResult("description must be a string"))
             }
-            newDescription = descriptionString
+            let trimmed = descriptionString.trimmingCharacters(in: .whitespacesAndNewlines)
+            newDescription = trimmed.isEmpty ? .clear : .set(trimmed)
+        } else {
+            newDescription = .noChange
         }
 
         return .valid(ValidatedMilestoneUpdate(
             status: newStatus, name: trimmedName, description: newDescription
         ))
+    }
+
+    /// Error result for a rename that collides with an existing milestone in the same
+    /// project, or `nil` when the name is free.
+    ///
+    /// A failed duplicate check reports the storage error rather than "no conflict":
+    /// CloudKit-backed SwiftData has no unique constraint, so this check is the whole
+    /// uniqueness invariant and a swallowed fetch failure would commit a duplicate
+    /// name [T-1614].
+    private func milestoneRenameConflict(_ name: String, milestone: Milestone) -> MCPToolResult? {
+        guard let project = milestone.project else { return nil }
+        do {
+            guard try milestoneService.milestoneNameExists(name, in: project, excluding: milestone.id) else {
+                return nil
+            }
+            return errorResult("A milestone with this name already exists in the project")
+        } catch {
+            return errorResult("Milestone name check failed: \(error)")
+        }
     }
 
     private func applyMilestoneUpdate(_ update: ValidatedMilestoneUpdate, to milestone: Milestone) {
@@ -803,8 +1045,13 @@ extension MCPToolHandler {
         if let name = update.name {
             milestone.name = name
         }
-        if let description = update.description {
-            milestone.milestoneDescription = description
+        switch update.description {
+        case .noChange:
+            break
+        case .set(let value):
+            milestone.milestoneDescription = value
+        case .clear:
+            milestone.milestoneDescription = nil
         }
     }
 }
@@ -863,14 +1110,9 @@ extension MCPToolHandler {
         }
 
         let task: TransitTask
-        do {
-            task = try taskService.resolveTask(from: args)
-        } catch TaskService.Error.invalidIdentifier(let field) {
-            // Reject malformed identifiers with a field-specific message
-            // instead of returning the generic not-found error. [T-808]
-            return errorResult(IntentHelpers.invalidIdentifierHint(for: field))
-        } catch {
-            return errorResult("Provide either displayId (integer) or taskId (UUID string)")
+        switch resolveTaskArgument(args) {
+        case .success(let resolved): task = resolved
+        case .failure(.message(let message)): return errorResult(message)
         }
 
         // Validate every field before applying any change. The validator is
@@ -924,28 +1166,44 @@ extension MCPToolHandler {
         } catch {
             return errorResult("Failed to fetch projects: \(error)")
         }
-        let results: [[String: Any]] = projects.map { project in
+        var results: [[String: Any]] = []
+        for project in projects {
             var dict: [String: Any] = [
                 "projectId": project.id.uuidString, "name": project.name,
                 "description": project.projectDescription, "colorHex": project.colorHex,
                 "activeTaskCount": projectService.activeTaskCount(for: project)
             ]
             if let gitRepo = project.gitRepo { dict["gitRepo"] = gitRepo }
-            let milestones = milestoneService.milestonesForProject(project)
+
+            let milestones: [Milestone]
+            do {
+                milestones = try milestoneService.milestonesForProject(project)
+            } catch {
+                return errorResult("Failed to fetch milestones: \(error)")
+            }
             if !milestones.isEmpty {
                 dict["milestones"] = milestones.map { milestoneSummaryDict($0) }
             }
-            return dict
+            results.append(dict)
         }
         return textResult(IntentHelpers.encodeJSONArray(results))
     }
 
     private func handleAddComment(_ args: [String: Any]) -> MCPToolResult {
-        guard let content = args["content"] as? String, !content.isEmpty else {
-            return errorResult("Missing required argument: content")
+        // Distinguish a missing required field from a present-but-non-string one.
+        // A bare `as? String` would silently drop a number/bool/array/null and
+        // misreport it as "Missing required argument", so reject the type
+        // mismatch with a field-specific message first, mirroring
+        // update_task_status [T-1205, T-1579].
+        let content: String
+        switch requiredString(args, key: "content") {
+        case .success(let value): content = value
+        case .failure(.message(let message)): return errorResult(message)
         }
-        guard let authorName = args["authorName"] as? String, !authorName.isEmpty else {
-            return errorResult("Missing required argument: authorName")
+        let authorName: String
+        switch requiredString(args, key: "authorName") {
+        case .success(let value): authorName = value
+        case .failure(.message(let message)): return errorResult(message)
         }
 
         // Reject non-integer displayId when key is present [T-634]
@@ -954,14 +1212,9 @@ extension MCPToolHandler {
         }
 
         let task: TransitTask
-        do {
-            task = try taskService.resolveTask(from: args)
-        } catch TaskService.Error.invalidIdentifier(let field) {
-            // Reject malformed identifiers with a field-specific message
-            // instead of returning the generic not-found error. [T-808]
-            return errorResult(IntentHelpers.invalidIdentifierHint(for: field))
-        } catch {
-            return errorResult("Provide either displayId (integer) or taskId (UUID string)")
+        switch resolveTaskArgument(args) {
+        case .success(let resolved): task = resolved
+        case .failure(.message(let message)): return errorResult(message)
         }
 
         let comment: Comment
@@ -977,26 +1230,19 @@ extension MCPToolHandler {
             return errorResult("Failed to add comment: \(error)")
         }
 
-        let isoFormatter = ISO8601DateFormatter()
-        let response: [String: Any] = [
-            "id": comment.id.uuidString,
-            "authorName": comment.authorName,
-            "content": comment.content,
-            "creationDate": isoFormatter.string(from: comment.creationDate)
-        ]
-        return textResult(IntentHelpers.encodeJSON(response))
+        return textResult(IntentHelpers.encodeJSON(commentResponse(comment)))
     }
 
     // MARK: - Helpers
 
-    private func validateCommentArgs(comment: String?, author: String?) -> (MCPToolResult?, Bool) {
+    private func validateCommentArgs(comment: String?, author: String?) -> MCPToolResult? {
         guard let comment, !comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return (nil, false)
+            return nil
         }
         guard let author, !author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return (errorResult("authorName is required when comment is provided"), false)
+            return errorResult("authorName is required when comment is provided")
         }
-        return (nil, true)
+        return nil
     }
 
     private func statusResponse(
@@ -1009,18 +1255,48 @@ extension MCPToolHandler {
         return res
     }
 
-    private func appendCommentDetails(to response: inout [String: Any], taskID: UUID, hasComment: Bool) {
-        guard hasComment,
-              let last = (try? commentService.fetchComments(for: taskID))?.last else { return }
-        let fmt = ISO8601DateFormatter()
-        response["comment"] = [
-            "id": last.id.uuidString, "authorName": last.authorName,
-            "content": last.content, "creationDate": fmt.string(from: last.creationDate)
-        ] as [String: Any]
+    private func commentResponse(_ comment: Comment) -> [String: Any] {
+        let formatter = ISO8601DateFormatter()
+        return [
+            "id": comment.id.uuidString,
+            "authorName": comment.authorName,
+            "content": comment.content,
+            "creationDate": formatter.string(from: comment.creationDate)
+        ]
     }
 
     enum ResolveError: Error {
         case message(String)
+    }
+
+    /// Resolves the task identified by `args`, mapping resolver failures to MCP messages.
+    ///
+    /// Shared by every task mutation tool so the three surfaces cannot drift apart.
+    /// `duplicateDisplayID` needs its own branch: more than one task carries the
+    /// requested display ID, which the operator repairs with display-ID maintenance.
+    /// The catch-all used to report it as "provide either displayId or taskId", so
+    /// duplicate-ID corruption was indistinguishable from a missing task. Wording
+    /// mirrors the milestone resolver's duplicate branch. [T-1837]
+    private func resolveTaskArgument(_ args: [String: Any]) -> Result<TransitTask, ResolveError> {
+        do {
+            return .success(try taskService.resolveTask(from: args))
+        } catch TaskService.Error.invalidIdentifier(let field) {
+            // Reject malformed identifiers with a field-specific message
+            // instead of returning the generic not-found error. [T-808]
+            return .failure(.message(IntentHelpers.invalidIdentifierHint(for: field)))
+        } catch TaskService.Error.duplicateDisplayID {
+            return .failure(.message(
+                duplicateTaskIdentifierMessage(displayId: IntentHelpers.parseIntValue(args["displayId"]))
+            ))
+        } catch {
+            return .failure(.message("Provide either displayId (integer) or taskId (UUID string)"))
+        }
+    }
+
+    /// Message for a display ID matched by more than one task. [T-1837]
+    private func duplicateTaskIdentifierMessage(displayId: Int?) -> String {
+        guard let displayId else { return "Duplicate task identifier detected" }
+        return "Duplicate task identifier detected for displayId \(displayId)"
     }
 
     private func textResult(_ text: String) -> MCPToolResult { MCPToolResult(content: [.text(text)], isError: nil) }
@@ -1041,6 +1317,26 @@ extension MCPToolHandler {
             return .failure(.message("Invalid arguments: must be a JSON object"))
         }
         return .success(dict)
+    }
+
+    /// Validates a required string argument by key, distinguishing a missing
+    /// field from a present-but-malformed one. Returns `.success(value)` for a
+    /// non-empty string, or `.failure` with "Missing required argument: <key>"
+    /// when absent/empty and "<key> must be a string" when present but not a
+    /// string (number, boolean, array, null). Without the explicit type check a
+    /// bare `as? String` collapses malformed values into the missing-field
+    /// error [T-1579].
+    private func requiredString(_ args: [String: Any], key: String) -> Result<String, ResolveError> {
+        guard let raw = args[key] else {
+            return .failure(.message("Missing required argument: \(key)"))
+        }
+        guard let value = raw as? String else {
+            return .failure(.message("\(key) must be a string"))
+        }
+        guard !value.isEmpty else {
+            return .failure(.message("Missing required argument: \(key)"))
+        }
+        return .success(value)
     }
 
     /// Validates a UUID-shaped argument by key. Returns `.success(nil)` when the
@@ -1182,9 +1478,9 @@ extension MCPToolHandler {
 
     private func taskToDict(
         _ task: TransitTask, formatter: ISO8601DateFormatter, detailed: Bool = false
-    ) -> [String: Any] {
+    ) throws -> [String: Any] {
         var dict = IntentHelpers.taskToDict(task, formatter: formatter, detailed: detailed)
-        let comments = (try? commentService.fetchComments(for: task.id)) ?? []
+        let comments = try commentFetcher.fetchComments(for: task.id)
         dict["comments"] = comments.map { [
             "id": $0.id.uuidString, "authorName": $0.authorName, "content": $0.content,
             "isAgent": $0.isAgent, "creationDate": formatter.string(from: $0.creationDate)

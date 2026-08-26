@@ -21,7 +21,8 @@ struct UpdateMilestoneIntent: AppIntent {
         (integer), "milestoneId" (UUID), or "name" + "project"/"projectId". \
         Update fields: "name" (new name when identified by displayId/milestoneId), \
         "newName" (new name when identified by name+project), \
-        "description" (new description), "status" (open | done | abandoned). \
+        "description" (new description; pass "" or whitespace-only to clear), \
+        "status" (open | done | abandoned). \
         Example: {"displayId": 1, "status": "done"}
         """
     )
@@ -49,8 +50,12 @@ struct UpdateMilestoneIntent: AppIntent {
     static func execute(
         input: String,
         milestoneService: MilestoneService,
-        projectService: ProjectService
+        projectService: ProjectService,
+        persistence: PersistenceAvailability = .shared
     ) -> String {
+        // Refuse to write while the in-memory fallback container is active [T-1836].
+        if let unavailable = IntentHelpers.fallbackStorageErrorJSON(persistence) { return unavailable }
+
         guard let json = IntentHelpers.parseJSON(input) else {
             return IntentError.invalidInput(hint: "Expected valid JSON object").json
         }
@@ -79,7 +84,7 @@ struct UpdateMilestoneIntent: AppIntent {
             do {
                 try milestoneService.save()
             } catch {
-                return IntentError.invalidInput(hint: "Update failed").json
+                return IntentError.internalError(hint: "Update failed").json
             }
         }
 
@@ -91,8 +96,8 @@ struct UpdateMilestoneIntent: AppIntent {
     private struct ValidatedUpdate {
         let status: MilestoneStatus?
         let name: String?
-        let description: String?
-        var hasChanges: Bool { status != nil || name != nil || description != nil }
+        let description: FieldChange<String>
+        var hasChanges: Bool { status != nil || name != nil || description.isChange }
     }
 
     private enum Validation {
@@ -135,26 +140,54 @@ struct UpdateMilestoneIntent: AppIntent {
             guard !trimmed.isEmpty else {
                 return .invalid(IntentHelpers.mapMilestoneError(.invalidName).json)
             }
-            if let project = milestone.project,
-               milestoneService.milestoneNameExists(trimmed, in: project, excluding: milestone.id) {
-                return .invalid(IntentHelpers.mapMilestoneError(.duplicateName).json)
+            if let conflict = renameConflict(trimmed, milestone: milestone, milestoneService: milestoneService) {
+                return .invalid(conflict)
             }
             trimmedName = trimmed
         }
 
-        // Validate description. Same reasoning as name: a present-but-non-string value
-        // must be rejected rather than silently dropped [T-1230].
-        var newDescription: String?
+        // Validate description. Same reasoning as name: a present-but-non-string
+        // value must be rejected rather than silently dropped [T-1230]. An empty
+        // or whitespace-only string is an explicit clear signal that sets the
+        // description back to nil, mirroring update_task's clear semantics [T-1555].
+        let newDescription: FieldChange<String>
         if let rawDescription = json["description"] {
             guard let descriptionString = rawDescription as? String else {
                 return .invalid(IntentError.invalidInput(hint: "description must be a string").json)
             }
-            newDescription = descriptionString
+            let trimmed = descriptionString.trimmingCharacters(in: .whitespacesAndNewlines)
+            newDescription = trimmed.isEmpty ? .clear : .set(trimmed)
+        } else {
+            newDescription = .noChange
         }
 
         return .valid(ValidatedUpdate(
             status: newStatus, name: trimmedName, description: newDescription
         ))
+    }
+
+    /// JSON error payload for a rename that collides with an existing milestone in the
+    /// same project, or `nil` when the name is free.
+    ///
+    /// A failed duplicate check surfaces as INTERNAL_ERROR rather than "no conflict":
+    /// CloudKit-backed SwiftData has no unique constraint, so this check is the whole
+    /// uniqueness invariant and a swallowed fetch failure would commit a duplicate
+    /// name [T-1614].
+    @MainActor
+    private static func renameConflict(
+        _ name: String,
+        milestone: Milestone,
+        milestoneService: MilestoneService
+    ) -> String? {
+        guard let project = milestone.project else { return nil }
+        do {
+            guard try milestoneService.milestoneNameExists(name, in: project, excluding: milestone.id) else {
+                return nil
+            }
+            return IntentHelpers.mapMilestoneError(.duplicateName).json
+        } catch {
+            return IntentError.internalError(hint: "Could not verify milestone name uniqueness: \(error)").json
+        }
     }
 
     // MARK: - Apply
@@ -172,8 +205,13 @@ struct UpdateMilestoneIntent: AppIntent {
         if let name = update.name {
             milestone.name = name
         }
-        if let description = update.description {
-            milestone.milestoneDescription = description
+        switch update.description {
+        case .noChange:
+            break
+        case .set(let value):
+            milestone.milestoneDescription = value
+        case .clear:
+            milestone.milestoneDescription = nil
         }
     }
 
@@ -191,6 +229,12 @@ struct UpdateMilestoneIntent: AppIntent {
         ]
         if let displayId = milestone.permanentDisplayId {
             response["displayId"] = displayId
+        }
+        // Emit description only when set, matching the MCP `milestoneToDict`
+        // serializer: a cleared (nil) description is omitted entirely so callers
+        // can distinguish "no description" from an empty string [T-1555].
+        if let description = milestone.milestoneDescription {
+            response["description"] = description
         }
         return IntentHelpers.encodeJSON(response)
     }

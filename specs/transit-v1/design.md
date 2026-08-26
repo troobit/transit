@@ -92,7 +92,7 @@ Transit/
 │   ├── Dashboard/
 │   │   ├── DashboardView.swift         # Root view, layout switching
 │   │   ├── KanbanBoardView.swift       # Multi-column board (iPad/Mac/landscape)
-│   │   ├── SingleColumnView.swift      # Segmented control layout (iPhone portrait/narrow)
+│   │   ├── SingleColumnView.swift      # Segmented control layout (width-based narrow fallback)
 │   │   ├── ColumnView.swift            # Single kanban column with header
 │   │   ├── TaskCardView.swift          # Glass card with project border
 │   │   └── FilterPopoverView.swift     # Project filter popover
@@ -196,7 +196,7 @@ enum TaskStatus: String, Codable, CaseIterable {
         self == .done || self == .abandoned
     }
 
-    /// Short labels for iPhone segmented control [req 13.2]
+    /// Short labels for the narrow segmented-control fallback [req 13.2]
     var shortLabel: String {
         switch column {
         case .idea: return "Idea"
@@ -452,15 +452,18 @@ struct DashboardView: View {
     @State private var selectedTask: TransitTask?
     @State private var showAddTask = false
     @State private var showFilter = false
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     /// Minimum width (in points) for a single kanban column.
     private static let columnMinWidth: CGFloat = 200
 
-    /// Whether the device is in iPhone landscape (compact vertical, any horizontal).
+    /// Whether this is a phone in landscape; iPad compact height remains width-adaptive.
     private var isPhoneLandscape: Bool {
-        verticalSizeClass == .compact
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone && verticalSizeClass == .compact
+        #else
+        false
+        #endif
     }
 
     var body: some View {
@@ -886,19 +889,21 @@ Requirements covered: [19.1], [19.2], [19.3]
 
 ### CloudKit Sync Toggle
 
-Toggling CloudKit sync at runtime is non-trivial — you cannot reconfigure a live `ModelContainer`. V1 uses a pragmatic approach:
+Toggling CloudKit sync at runtime is non-trivial — you cannot reconfigure a live `ModelContainer`. The toggle is therefore **restart-scoped and explicitly disclosed as such** (Decision 21, superseding Decision 19):
 
-- The `ModelContainer` is always created with `cloudKitDatabase: .private(...)`.
-- The sync toggle in Settings controls a `UserDefaults` flag (`syncEnabled`).
-- When `syncEnabled == false`: the app sets the `NSPersistentCloudKitContainer`'s underlying `NSPersistentStoreDescription.cloudKitContainerOptions = nil` to pause sync. Local reads and writes continue normally.
-- When `syncEnabled` transitions from `false` to `true`: restore `cloudKitContainerOptions`, then call `container.initializeCloudKitSchema(options: [])` followed by a manual export of pending changes. SwiftData's persistent history tracking handles the delta sync — changes made while sync was off are pushed on re-enable. [req 12.9]
+- The sync toggle in Settings controls a `UserDefaults` flag (`syncEnabled`), surfaced as `SyncManager.isSyncEnabled`.
+- The `ModelContainer`'s CloudKit mode is chosen once in `TransitApp.init` from that flag — `cloudKitDatabase: .private(...)` when enabled, `.none` when disabled — and never changes for the lifetime of the process.
+- `SyncManager` tracks the two separately: `isSyncEnabled` (the preference, flips immediately) and `isCloudSyncActive` (the mode the live container actually runs in, fixed at launch). `syncChangeRequiresRestart` is true while they disagree.
+- The Settings toggle always carries a caption stating that the change takes effect after quitting and reopening Transit, escalating to an explicit pending-restart notice while `syncChangeRequiresRestart` is true. The toggle must never imply immediate effect. [req 12.7, req 15.4]
+- Everything that reaches CloudKit directly — the display ID counter in particular — gates on `isCloudSyncActive`, never on the preference. With sync off at launch the counter record is never read or written, and provisional IDs accumulate. [T-1797]
+- Re-enabling sync takes effect on the next launch. SwiftData's persistent history tracking then handles the delta sync of changes made while sync was off, and `promoteProvisionalTasks` / `promoteProvisionalMilestones` upgrade the accumulated provisional IDs. [req 12.9]
 
-**Fallback**: If the above approach proves unreliable during implementation, an acceptable alternative is recreating the `ModelContainer` with a new configuration. This requires dismissing all views, creating a new container, and re-injecting it into the environment. More disruptive but simpler to reason about.
+**Rejected**: recreating the `ModelContainer` at runtime (dismissing views, building a new container, re-injecting it), and pausing sync by nilling `NSPersistentStoreDescription.cloudKitContainerOptions`. Swapping a live CloudKit-backed container out from under active views, the MCP server, and in-flight writes carries more regression risk than the disclosure gap it closes. See Decision 21.
 
 ### CloudKit Sync Errors
 
 - **Quota exceeded / account issues** → Surface via SwiftData's error handling. Not custom-handled in V1.
-- **Provisional tasks with sync disabled** → If the user disables sync while provisional tasks exist, those tasks keep their "T-•" IDs until sync is re-enabled. On re-enable, `promoteProvisionalTasks` runs as part of the sync restoration flow.
+- **Provisional tasks with sync disabled** → If the user disables sync while provisional tasks exist, those tasks keep their "T-•" IDs until sync is re-enabled. Tasks and milestones created in a sync-disabled launch also get provisional IDs, because the CloudKit counter is off limits in that mode. On re-enable and relaunch, `promoteProvisionalTasks` / `promoteProvisionalMilestones` run as part of the sync restoration flow. [T-1797]
 
 ### UI Validation Errors
 
@@ -1022,7 +1027,7 @@ UI tests focus on navigation flows and presentation, not business logic (which i
 | Empty column shows empty state message | [20.2] |
 | Dashboard with zero tasks shows global empty state | [20.1] |
 | Settings with zero projects shows create prompt | [20.4] |
-| iPhone portrait defaults to Active segment | [13.3] |
+| iPhone portrait uses Kanban when two columns fit and Active-segment fallback when only one fits | [13.1], [13.3] |
 | Abandoned task card shows reduced opacity | [5.7] |
 
 ### Integration Tests

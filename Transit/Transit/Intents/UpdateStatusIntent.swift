@@ -37,13 +37,27 @@ struct UpdateStatusIntent: AppIntent {
     // MARK: - Logic (testable without @Dependency)
 
     @MainActor
-    static func execute(input: String, taskService: TaskService) -> String {
+    static func execute(
+        input: String,
+        taskService: TaskService,
+        persistence: PersistenceAvailability = .shared
+    ) -> String {
+        // Refuse to write while the in-memory fallback container is active [T-1836].
+        if let unavailable = IntentHelpers.fallbackStorageErrorJSON(persistence) { return unavailable }
+
         guard let json = IntentHelpers.parseJSON(input) else {
             return IntentError.invalidInput(hint: "Expected valid JSON object").json
         }
 
-        guard let statusString = json["status"] as? String else {
+        // When the "status" key is present it MUST be a string — a non-string value
+        // (integer, boolean, array, null) would otherwise be silently dropped by
+        // `as? String` and misreported as a missing field. Reject it explicitly,
+        // consistent with the milestone status paths [T-1544].
+        guard json["status"] != nil else {
             return IntentError.invalidInput(hint: "Missing required field: status").json
+        }
+        guard let statusString = json["status"] as? String else {
+            return IntentError.invalidStatus(hint: "status must be a string").json
         }
         guard let newStatus = TaskStatus(rawValue: statusString) else {
             return IntentError.invalidStatus(hint: "Unknown status: \(statusString)").json
@@ -59,26 +73,22 @@ struct UpdateStatusIntent: AppIntent {
             ).json
         }
 
+        // Resolve through the shared helper so this intent reports malformed
+        // identifiers (INVALID_INPUT, T-808) and duplicate display IDs
+        // (INTERNAL_ERROR, T-1837) exactly like UpdateTaskIntent does — an
+        // inlined copy of the mapping is what let the duplicate case drift into
+        // TASK_NOT_FOUND here.
         let task: TransitTask
-        do {
-            task = try taskService.resolveTask(from: json)
-        } catch TaskService.Error.invalidIdentifier(let field) {
-            // Reject malformed identifiers with a field-specific INVALID_INPUT
-            // instead of falling back to TASK_NOT_FOUND. [T-808]
-            return IntentError.invalidInput(
-                hint: IntentHelpers.invalidIdentifierHint(for: field)
-            ).json
-        } catch {
-            return IntentError.taskNotFound(
-                hint: "Provide either displayId (integer) or taskId (UUID)"
-            ).json
+        switch IntentHelpers.resolveTask(from: json, taskService: taskService) {
+        case .success(let resolved): task = resolved
+        case .failure(let error): return error.json
         }
 
         let previousStatus = task.statusRawValue
         do {
             try taskService.updateStatus(task: task, to: newStatus)
         } catch {
-            return IntentError.invalidInput(hint: "Status update failed").json
+            return IntentError.internalError(hint: "Status update failed").json
         }
 
         var response: [String: Any] = [

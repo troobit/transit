@@ -1,3 +1,4 @@
+// swiftlint:disable file_length
 import SwiftData
 import SwiftUI
 
@@ -27,6 +28,7 @@ struct SettingsView: View {
     @State private var categoryHistory: [SettingsCategory] = [.general]
     @State private var historyIndex = 0
     @State private var isNavigatingHistory = false
+    @State private var mcpPortChangeCoordinator = MCPPortChangeCoordinator()
     #endif
 
     var body: some View {
@@ -107,10 +109,16 @@ struct SettingsView: View {
         Section("General") {
             TextField("Your Name", text: $userDisplayName)
             LabeledContent("About Transit", value: appVersion)
-            Toggle("iCloud Sync", isOn: $syncEnabled)
-                .onChange(of: syncEnabled) { _, enabled in
-                    syncManager.setSyncEnabled(enabled)
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("iCloud Sync", isOn: $syncEnabled)
+                    .onChange(of: syncEnabled) { _, enabled in
+                        syncManager.setSyncEnabled(enabled)
+                    }
+                Text(syncFootnote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("settings.syncFootnote")
+            }
             NavigationLink(value: NavigationDestination.acknowledgments) {
                 Text("Acknowledgments")
             }
@@ -130,6 +138,23 @@ struct SettingsView: View {
     #endif
 
     // MARK: - Shared Helpers
+
+    /// Disclosure shown under the iCloud Sync toggle.
+    ///
+    /// SwiftData fixes a container's CloudKit mode at launch and Transit deliberately does
+    /// not swap the live container out underneath running views, the MCP server, and
+    /// in-flight writes (Decision 21). The toggle is therefore restart-scoped, and the UI
+    /// says so rather than implying an immediate effect [T-1857, req 12.7].
+    static func syncFootnote(requiresRestart: Bool) -> String {
+        requiresRestart
+            ? "Quit and reopen Transit to apply this change. "
+                + "Until then, syncing continues as it was when Transit launched."
+            : "Takes effect after you quit and reopen Transit."
+    }
+
+    var syncFootnote: String {
+        Self.syncFootnote(requiresRestart: syncManager.syncChangeRequiresRestart)
+    }
 
     private func projectRow(_ project: Project) -> some View {
         HStack(spacing: 12) {
@@ -288,6 +313,32 @@ extension SettingsView {
         }
     }
 
+    fileprivate enum MCPLifecycleRequest {
+        case start
+        case stop
+    }
+
+    /// Submits an enable/disable request without tracking it. `MCPServer`
+    /// serializes overlapping requests onto its latest desired state.
+    fileprivate func scheduleMCP(_ request: MCPLifecycleRequest) {
+        let port = mcpSettings.port
+        Task { @MainActor in
+            switch request {
+            case .start: await mcpServer.start(port: port)
+            case .stop: await mcpServer.stop()
+            }
+        }
+    }
+
+    fileprivate func scheduleCommittedMCPPortChange(_ port: Int) {
+        mcpPortChangeCoordinator.enqueueCommittedPort(
+            port,
+            isEnabled: mcpSettings.isEnabled
+        ) { port in
+            await mcpServer.start(port: port)
+        }
+    }
+
     fileprivate var macOSMCPSection: some View {
         @Bindable var settings = mcpSettings
         return LiquidGlassSection {
@@ -298,10 +349,11 @@ extension SettingsView {
                         .toggleStyle(.switch)
                         .onChange(of: mcpSettings.isEnabled) { _, enabled in
                             if enabled {
-                                mcpServer.start(port: mcpSettings.port)
+                                scheduleMCP(.start)
                                 syncManager.startHeartbeat(context: modelContext)
                             } else {
-                                mcpServer.stop()
+                                mcpPortChangeCoordinator.cancelPendingPortChange()
+                                scheduleMCP(.stop)
                                 syncManager.stopHeartbeat()
                             }
                         }
@@ -310,9 +362,8 @@ extension SettingsView {
                     FormRow("Port", labelWidth: Self.labelWidth) {
                         TextField("", value: $settings.port, format: .number)
                             .frame(width: 80)
-                            .onSubmit {
-                                mcpServer.stop()
-                                mcpServer.start(port: mcpSettings.port)
+                            .onChange(of: mcpSettings.port) { _, port in
+                                scheduleCommittedMCPPortChange(port)
                             }
                     }
                     FormRow("Status", labelWidth: Self.labelWidth) {
@@ -327,10 +378,13 @@ extension SettingsView {
                             }
                         }
                     }
-                    if MCPSettings.isValidPort(mcpSettings.port) {
+                    if let setupPort = MCPPortChangeState.setupCommandPort(
+                        isEnabled: mcpSettings.isEnabled,
+                        activeListenerPort: mcpServer.activePort
+                    ) {
                         FormRow("Setup", labelWidth: Self.labelWidth) {
                             let command =
-                                "claude mcp add transit --transport http http://localhost:\(mcpSettings.port)/mcp"
+                                "claude mcp add transit --transport http http://localhost:\(setupPort)/mcp"
                             Text(command)
                                 .font(.caption.monospaced())
                                 .textSelection(.enabled)
@@ -342,6 +396,11 @@ extension SettingsView {
                     Toggle("Expose maintenance tools", isOn: $settings.maintenanceToolsEnabled)
                         .toggleStyle(.switch)
                 }
+            }
+        }
+        .onDisappear {
+            Task { @MainActor in
+                await mcpPortChangeCoordinator.flushPendingPortChange()
             }
         }
     }
@@ -385,12 +444,19 @@ extension SettingsView {
                         .foregroundStyle(.secondary)
                 }
                 FormRow("iCloud Sync", labelWidth: Self.labelWidth) {
-                    Toggle("", isOn: $syncEnabled)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .onChange(of: syncEnabled) { _, enabled in
-                            syncManager.setSyncEnabled(enabled)
-                        }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("", isOn: $syncEnabled)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .onChange(of: syncEnabled) { _, enabled in
+                                syncManager.setSyncEnabled(enabled)
+                            }
+                        Text(syncFootnote)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("settings.syncFootnote")
+                    }
                 }
             }
         }

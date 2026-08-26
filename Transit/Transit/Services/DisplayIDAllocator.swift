@@ -16,6 +16,16 @@ final class DisplayIDAllocator: @unchecked Sendable {
     enum Error: Swift.Error, Equatable {
         case conflict
         case retriesExhausted
+        /// The live `ModelContainer` was created with `cloudKitDatabase: .none`, so the
+        /// CloudKit counter record is off limits (T-1797). Callers treat this like any
+        /// other allocation failure and fall back to a provisional ID.
+        case cloudSyncInactive
+        /// The caller's `excluding:` snapshot of already-used display IDs could not be
+        /// read, so the collision guard cannot be evaluated (T-1621). Distinct from the
+        /// CloudKit failures above because it means the *local* store is unreadable:
+        /// callers must not treat it as an offline condition and fall back to a
+        /// provisional ID. The description carries the underlying storage error.
+        case usedIDLookupFailed(description: String)
     }
 
     /// Abstracts the counter persistence so tests can inject an in-memory store.
@@ -29,6 +39,18 @@ final class DisplayIDAllocator: @unchecked Sendable {
     /// store via `init(store:retryLimit:)`.
     let counterStore: CounterStore
     private let retryLimit: Int
+
+    /// Whether the live `ModelContainer` is CloudKit-backed. The display-ID counter lives
+    /// in SwiftData's CloudKit zone, so when the container was created with
+    /// `cloudKitDatabase: .none` the counter must not be read or written at all —
+    /// allocation and promotion no-op and provisional IDs accumulate until the user
+    /// re-enables sync and relaunches (T-1797).
+    ///
+    /// Fixed at construction because SwiftData fixes the container's CloudKit mode at
+    /// launch; flipping the Settings toggle does not change what the live container does
+    /// (T-1857). Callers that need to skip work entirely — rather than catch the thrown
+    /// `.cloudSyncInactive` — can read this directly.
+    let isCloudSyncActive: Bool
 
     /// Single-flight guard for `promoteProvisionalTasks`. Prevents concurrent
     /// promotion runs from overlapping (T-597). Must only be accessed from
@@ -46,7 +68,7 @@ final class DisplayIDAllocator: @unchecked Sendable {
     /// on the CounterStore's compare-and-swap.
     ///
     /// Must only be accessed from @MainActor callers (see note above).
-    private var allocationGate: AllocationGate = .init()
+    private let allocationGate: AllocationGate
 
     /// IDs this process has already handed out but whose owners may not yet have
     /// committed them to the local store. The caller's `usedIDs` closure only
@@ -57,22 +79,35 @@ final class DisplayIDAllocator: @unchecked Sendable {
     /// window (T-1395). Only mutated while holding the gate, on @MainActor.
     private var issuedIDs: Set<Int> = []
 
-    init(store: CounterStore, retryLimit: Int = 5) {
+    init(
+        store: CounterStore,
+        retryLimit: Int = 5,
+        isCloudSyncActive: Bool = true,
+        onWaiterQueued: (@Sendable () -> Void)? = nil,
+        onWaiterCancelled: (@Sendable () -> Void)? = nil
+    ) {
         self.counterStore = store
         self.retryLimit = max(1, retryLimit)
+        self.isCloudSyncActive = isCloudSyncActive
+        self.allocationGate = AllocationGate(
+            onWaiterQueued: onWaiterQueued,
+            onWaiterCancelled: onWaiterCancelled
+        )
     }
 
     convenience init(
         container: CKContainer = .default(),
         counterRecordName: String = "global-counter",
-        retryLimit: Int = 5
+        retryLimit: Int = 5,
+        isCloudSyncActive: Bool = true
     ) {
         self.init(
             store: CloudKitCounterStore(
                 database: container.privateCloudDatabase,
                 recordName: counterRecordName
             ),
-            retryLimit: retryLimit
+            retryLimit: retryLimit,
+            isCloudSyncActive: isCloudSyncActive
         )
     }
 
@@ -98,8 +133,18 @@ final class DisplayIDAllocator: @unchecked Sendable {
     ///
     /// Allocation is serialised in-process via `allocationGate` so concurrent
     /// callers run their load→CAS cycles one at a time.
-    func allocateNextID(excluding usedIDs: @MainActor @Sendable () -> Set<Int> = { [] }) async throws -> Int {
-        try await allocationGate.run {
+    ///
+    /// Throws `.cloudSyncInactive` immediately — before the gate and before any store
+    /// access — when the live container is not CloudKit-backed (T-1797).
+    ///
+    /// `usedIDs` is allowed to throw. A storage failure there means the guard cannot be
+    /// evaluated at all, so allocation fails with `.usedIDLookupFailed` rather than
+    /// proceeding against an empty set that would silently disable it (T-1621).
+    func allocateNextID(
+        excluding usedIDs: @MainActor @Sendable () throws -> Set<Int> = { [] }
+    ) async throws -> Int {
+        guard isCloudSyncActive else { throw Error.cloudSyncInactive }
+        return try await allocationGate.run {
             try await self.allocateLocked(excluding: usedIDs)
         }
     }
@@ -108,7 +153,9 @@ final class DisplayIDAllocator: @unchecked Sendable {
     /// allocation gate, so reads and CAS writes do not interleave with another
     /// in-process allocation. The `usedIDs` snapshot is recomputed on every
     /// attempt inside the gate so it always reflects the latest committed state.
-    private func allocateLocked(excluding usedIDs: @MainActor @Sendable () -> Set<Int>) async throws -> Int {
+    private func allocateLocked(
+        excluding usedIDs: @MainActor @Sendable () throws -> Set<Int>
+    ) async throws -> Int {
         var attempt = 0
         while attempt < retryLimit {
             attempt += 1
@@ -118,7 +165,16 @@ final class DisplayIDAllocator: @unchecked Sendable {
             // Combine committed IDs (from the caller) with IDs this process has
             // already issued but not yet observed committed, so neither a stale
             // counter read nor the allocate→commit gap can yield a duplicate.
-            let used = await usedIDs().union(issuedIDs)
+            let committed: Set<Int>
+            do {
+                committed = try await usedIDs()
+            } catch {
+                // Without the snapshot the collision guard below is meaningless, so
+                // fail the allocation instead of returning a candidate we could not
+                // check (T-1621).
+                throw Error.usedIDLookupFailed(description: "\(error)")
+            }
+            let used = committed.union(issuedIDs)
 
             // If the counter points at an ID that is already in use, skip past
             // the whole occupied range in one CAS instead of handing back a
@@ -155,11 +211,17 @@ final class DisplayIDAllocator: @unchecked Sendable {
     /// Finds tasks with provisional display IDs (permanentDisplayId == nil),
     /// sorts them by creation date, and allocates permanent IDs one at a time.
     /// `save` is injectable for tests that need to simulate a save failure
-    /// after the permanent ID has been assigned in memory.
+    /// after the permanent ID has been assigned in memory. `usedTaskIDs` supplements
+    /// the default committed-store and live/pending IDs; tests can inject a
+    /// throwing source to verify fail-closed behavior (T-1621, T-1939).
     func promoteProvisionalTasks(
         in context: ModelContext,
+        usedTaskIDs: (@MainActor @Sendable () throws -> Set<Int>)? = nil,
         save: (ModelContext) throws -> Void = { try $0.save() }
     ) async {
+        // Scene activation and connectivity restore both call this unconditionally; with
+        // sync off there is nothing to promote to, so bail before even fetching (T-1797).
+        guard isCloudSyncActive else { return }
         guard !isPromotingTasks else { return }
         isPromotingTasks = true
         defer { isPromotingTasks = false }
@@ -173,33 +235,43 @@ final class DisplayIDAllocator: @unchecked Sendable {
             return
         }
 
+        // Recompute all blockers inside the gate; any source failure fails closed (T-1395, T-1621, T-1939).
+        let storedAndLiveIDs = UsedDisplayIDs(modelContext: context)
+        let usedIDs: @MainActor @Sendable () throws -> Set<Int> = {
+            try storedAndLiveIDs.tasks().union(usedTaskIDs?() ?? [])
+        }
+        let recordLookup = DisplayIDRecordLookup(modelContext: context)
+
         for task in tasks {
+            let newID: Int
             do {
-                // Exclude IDs already committed locally (recomputed inside the
-                // gate so just-promoted IDs are included) so promotion never
-                // assigns a duplicate (T-1395).
-                let newID = try await allocateNextID(excluding: { Self.usedTaskDisplayIDs(in: context) })
-                task.permanentDisplayId = newID
+                newID = try await allocateNextID(excluding: usedIDs)
+                // Allocation suspends, so re-read committed state through a transient
+                // context before mutating the stale registered object (T-2020).
+                // Missing or unreadable records fail closed.
+                guard try recordLookup.taskIsStillProvisional(id: task.id) else {
+                    // The allocated counter value cannot be reused safely; another
+                    // record may already have observed it, so deliberately leave a gap.
+                    continue
+                }
+            } catch {
+                // Stop on allocation or committed-state read failure. Remaining
+                // tasks will be retried by the next lifecycle promotion pass.
+                break
+            }
+
+            task.permanentDisplayId = newID
+            do {
                 try save(context)
             } catch {
-                // Revert only this promotion attempt so unrelated unsaved edits
-                // on the shared context survive connectivity-triggered retries.
-                task.permanentDisplayId = nil
-                // Stop on first failure -- remaining tasks will be retried next pass.
+                // Revert only the value this promotion assigned. If SwiftData merged
+                // a peer value, preserve it rather than resetting the record to nil.
+                if task.permanentDisplayId == newID {
+                    task.permanentDisplayId = nil
+                }
                 break
             }
         }
-    }
-
-    /// Permanent task display IDs already committed to `context`. Used to keep
-    /// promotion allocations collision-free (T-1395). Failures degrade to an
-    /// empty set so promotion still proceeds.
-    private static func usedTaskDisplayIDs(in context: ModelContext) -> Set<Int> {
-        let descriptor = FetchDescriptor<TransitTask>(
-            predicate: #Predicate { $0.permanentDisplayId != nil }
-        )
-        guard let tasks = try? context.fetch(descriptor) else { return [] }
-        return Set(tasks.compactMap(\.permanentDisplayId))
     }
 }
 
@@ -214,6 +286,10 @@ final class DisplayIDAllocator: @unchecked Sendable {
 /// sequentially even when many callers race.
 private actor AllocationGate {
     private var isLocked = false
+    /// Test-only lifecycle observers make the queued-cancellation regression
+    /// deterministic. Production callers leave both nil.
+    private let onWaiterQueued: (@Sendable () -> Void)?
+    private let onWaiterCancelled: (@Sendable () -> Void)?
     /// FIFO queue of suspended callers, keyed by a monotonically increasing id so
     /// a cancelled caller can locate and remove its own continuation without
     /// disturbing arrival order. `Bool` is the acquisition outcome handed to the
@@ -222,7 +298,24 @@ private actor AllocationGate {
     private var waiters: [(id: UInt64, continuation: CheckedContinuation<Bool, Never>)] = []
     private var nextWaiterID: UInt64 = 0
 
+    init(
+        onWaiterQueued: (@Sendable () -> Void)? = nil,
+        onWaiterCancelled: (@Sendable () -> Void)? = nil
+    ) {
+        self.onWaiterQueued = onWaiterQueued
+        self.onWaiterCancelled = onWaiterCancelled
+    }
+
     /// Runs `body` while holding the lock. Other callers queue until it returns.
+    ///
+    /// Cancellation is checked after acquisition, before `body` starts. That
+    /// closes the two windows the waiter-queue handling below does not cover: a
+    /// caller that is already cancelled when it takes an uncontended lock, and a
+    /// caller that is cancelled while `release()` is handing it the lock (T-1765).
+    /// The check deliberately sits *after* `acquire()` — an equivalent pre-acquire
+    /// check would be redundant (both windows still end in this check) and would
+    /// stop cancelled callers from ever reaching the waiter queue, leaving the
+    /// queued-waiter path below untestable.
     ///
     /// Acquisition is cancellation-aware: if the calling Task is cancelled while
     /// suspended in the waiter queue, its continuation is removed and resumed
@@ -230,12 +323,13 @@ private actor AllocationGate {
     /// "continuation leaked" check on teardown). A waiter that is cancelled out of
     /// the queue never held the lock, so `run` throws `CancellationError` without
     /// calling `release` — the lock is never lost. If cancellation races and loses
-    /// (the lock was already handed to this waiter via `release`), the waiter keeps
-    /// the lock, runs `body`, and releases normally.
+    /// (the lock was already handed to this waiter via `release`), the post-acquire
+    /// check observes it, and `defer` still releases the lock without running `body`.
     func run<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
         let acquired = await acquire()
         guard acquired else { throw CancellationError() }
         defer { release() }
+        try Task.checkCancellation()
         return try await body()
     }
 
@@ -251,6 +345,7 @@ private actor AllocationGate {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 waiters.append((id: id, continuation: continuation))
+                onWaiterQueued?()
             }
         } onCancel: {
             Task { await self.cancelWaiter(id: id) }
@@ -264,6 +359,7 @@ private actor AllocationGate {
     private func cancelWaiter(id: UInt64) {
         guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
         let waiter = waiters.remove(at: index)
+        onWaiterCancelled?()
         waiter.continuation.resume(returning: false)
     }
 
@@ -300,87 +396,5 @@ extension DisplayIDAllocator.CounterStore {
             }
         }
         throw DisplayIDAllocator.Error.retriesExhausted
-    }
-}
-
-// MARK: - CloudKit Implementation
-
-private final class CloudKitCounterStore: DisplayIDAllocator.CounterStore {
-    private static let counterRecordType = "DisplayIDCounter"
-    private static let counterField = "nextDisplayId"
-    private static let zoneID = CKRecordZone.ID(
-        zoneName: "com.apple.coredata.cloudkit.zone",
-        ownerName: CKCurrentUserDefaultName
-    )
-
-    private let counterRecordID: CKRecord.ID
-    private let database: CKDatabase
-
-    init(database: CKDatabase, recordName: String = "global-counter") {
-        self.database = database
-        self.counterRecordID = CKRecord.ID(recordName: recordName, zoneID: Self.zoneID)
-    }
-
-    func loadCounter() async throws -> DisplayIDAllocator.CounterSnapshot {
-        do {
-            let record = try await database.record(for: counterRecordID)
-            let nextID = Self.extractNextDisplayID(from: record)
-            return DisplayIDAllocator.CounterSnapshot(
-                nextDisplayID: nextID,
-                changeTag: record.recordChangeTag
-            )
-        } catch let error as CKError where error.code == .unknownItem {
-            return DisplayIDAllocator.CounterSnapshot(nextDisplayID: 1, changeTag: nil)
-        }
-    }
-
-    func saveCounter(nextDisplayID: Int, expectedChangeTag: String?) async throws {
-        let record: CKRecord
-        if let expectedChangeTag {
-            let fetchedRecord = try await database.record(for: counterRecordID)
-            guard fetchedRecord.recordChangeTag == expectedChangeTag else {
-                throw DisplayIDAllocator.Error.conflict
-            }
-            record = fetchedRecord
-        } else {
-            record = CKRecord(recordType: Self.counterRecordType, recordID: counterRecordID)
-        }
-        record[Self.counterField] = NSNumber(value: nextDisplayID)
-
-        do {
-            try await modify(recordsToSave: [record])
-        } catch let error as CKError where error.code == .serverRecordChanged {
-            throw DisplayIDAllocator.Error.conflict
-        }
-    }
-
-    private func modify(recordsToSave: [CKRecord]) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Swift.Error>) in
-            let operation = CKModifyRecordsOperation(
-                recordsToSave: recordsToSave,
-                recordIDsToDelete: nil
-            )
-            operation.savePolicy = .ifServerRecordUnchanged
-            operation.isAtomic = true
-            operation.modifyRecordsResultBlock = { result in
-                switch result {
-                case .success:
-                    continuation.resume()
-                case .failure(let error):
-                    continuation.resume(throwing: error)
-                }
-            }
-            database.add(operation)
-        }
-    }
-
-    private static func extractNextDisplayID(from record: CKRecord) -> Int {
-        if let number = record[counterField] as? NSNumber {
-            return max(1, number.intValue)
-        }
-        if let value = record[counterField] as? Int {
-            return max(1, value)
-        }
-        return 1
     }
 }

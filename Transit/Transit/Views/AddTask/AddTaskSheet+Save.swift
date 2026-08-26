@@ -1,11 +1,15 @@
 import SwiftData
 import SwiftUI
 
+/// Ties the shared creation lifecycle to Add Task terminology at its call sites
+/// and in the regression suite.
+typealias AddTaskSaveLifecycle = CreateSaveLifecycle
+
 // MARK: - Actions
 
 extension AddTaskSheet {
 
-    func save() async {
+    func save() {
         guard let project = selectedProject else { return }
         let trimmedName = name.trimmedForFormInput()
         guard !trimmedName.isEmpty else { return }
@@ -19,20 +23,45 @@ extension AddTaskSheet {
             projectID: project.id,
             milestone: selectedMilestone
         )
+        guard saveLifecycle.beginSave() else { return }
 
-        isSaving = true
-        defer { isSaving = false }
+        let task = Task { @MainActor in
+            do {
+                try await Self.persist(draft: draft, taskService: taskService)
 
-        do {
-            try await Self.persist(
-                draft: draft,
-                taskService: taskService,
-                milestoneService: milestoneService
-            )
-            dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
+                // TaskService checks cancellation immediately before insertion.
+                // Both this continuation and `onDisappear` run on MainActor with
+                // no suspension here, so a returning persist is committed success.
+                // Record it before dismissal so disappearance cannot cancel it.
+                guard saveLifecycle.completeSave() else {
+                    assertionFailure("Persisted Add Task must still own its save lifecycle")
+                    return
+                }
+                saveTask = nil
+                dismiss()
+            } catch is CancellationError {
+                finishCancelledSave()
+            } catch {
+                if Task.isCancelled {
+                    finishCancelledSave()
+                } else {
+                    saveLifecycle.completeFailure()
+                    saveTask = nil
+                    errorMessage = error.localizedDescription
+                }
+            }
         }
+        saveTask = task
+    }
+
+    func cancelSaveForDisappearance() {
+        guard saveLifecycle.cancelForDisappearance() else { return }
+        saveTask?.cancel()
+    }
+
+    func finishCancelledSave() {
+        saveLifecycle.completeCancellation()
+        saveTask = nil
     }
 
     /// Fields collected by the New Task form, ready to be persisted.
@@ -45,36 +74,20 @@ extension AddTaskSheet {
         let milestone: Milestone?
     }
 
-    /// Persists a new task and optionally assigns a milestone. Extracted as a
+    /// Persists a new task and optional milestone as one aggregate. Extracted as a
     /// static helper because the SwiftUI view layer cannot be invoked directly
     /// from tests.
-    ///
-    /// When milestone assignment fails after `createTask` has already saved
-    /// the task, the newly-created task is deleted before rethrowing so the
-    /// operation is atomic from the user's perspective. Matches the cleanup
-    /// pattern used by `CreateTaskIntent` and MCP `create_task` [T-558,
-    /// T-855].
     static func persist(
         draft: TaskDraft,
-        taskService: TaskService,
-        milestoneService: MilestoneService
+        taskService: TaskService
     ) async throws {
-        let task = try await taskService.createTask(
+        _ = try await taskService.createTask(
             name: draft.name,
             description: draft.description,
             type: draft.type,
             projectID: draft.projectID,
-            priority: draft.priority
+            priority: draft.priority,
+            milestone: draft.milestone
         )
-        guard let milestone = draft.milestone else { return }
-        do {
-            try milestoneService.setMilestone(milestone, on: task)
-        } catch {
-            // Avoid leaving an orphaned task in the store when the milestone
-            // cannot be attached. `deleteTask` is best-effort: if it also
-            // fails we still surface the original assignment error.
-            try? taskService.deleteTask(task)
-            throw error
-        }
     }
 }

@@ -49,6 +49,13 @@ nonisolated enum IntentHelpers {
         return json
     }
 
+    /// Returns whether a present metadata value has the required JSON object shape.
+    /// This intentionally validates only the container; values inside a valid object continue to
+    /// follow the tolerant T-723 contract implemented by `stringMetadata(from:)`.
+    static func isMetadataObject(_ value: Any?) -> Bool {
+        value is [String: Any] || value is [String: String]
+    }
+
     /// Extracts string metadata entries from a JSON object value.
     /// Non-string values are ignored because task metadata is stored as `[String: String]`.
     static func stringMetadata(from value: Any?) -> [String: String]? {
@@ -97,6 +104,18 @@ nonisolated enum IntentHelpers {
         return text
     }
 
+    /// The JSON error body every mutating App Intent returns while Transit is running on the
+    /// in-memory fallback container, or `nil` when writes are durable.
+    ///
+    /// INTERNAL_ERROR is the documented code for "the request was well-formed but Transit could
+    /// not carry it out", which is exactly this case — the caller did nothing wrong, the store
+    /// did. Reusing it keeps the error vocabulary unchanged for existing CLI callers [T-1836].
+    @MainActor
+    static func fallbackStorageErrorJSON(_ persistence: PersistenceAvailability) -> String? {
+        guard persistence.isFallbackStorageActive else { return nil }
+        return IntentError.internalError(hint: PersistenceAvailability.unavailableHint).json
+    }
+
     /// Translates ProjectLookupError to IntentError.
     static func mapProjectLookupError(_ error: ProjectLookupError) -> IntentError {
         switch error {
@@ -104,6 +123,8 @@ nonisolated enum IntentHelpers {
             .projectNotFound(hint: hint)
         case .ambiguous(let hint):
             .ambiguousProject(hint: hint)
+        case .storageFailure(let hint):
+            .internalError(hint: hint)
         case .noIdentifier:
             .invalidInput(hint: "Either projectId or project name is required")
         }
@@ -118,6 +139,8 @@ nonisolated enum IntentHelpers {
             .milestoneNotFound(hint: "No matching milestone found")
         case .duplicateName:
             .duplicateMilestoneName(hint: "A milestone with this name already exists in the project")
+        case .ambiguousName:
+            .ambiguousMilestone(hint: "Multiple milestones with this name exist in the project")
         case .duplicateDisplayID:
             .internalError(hint: "A duplicate milestone identifier was detected")
         case .projectRequired:
@@ -139,11 +162,34 @@ nonisolated enum IntentHelpers {
             return .success(try taskService.resolveTask(from: json))
         } catch TaskService.Error.invalidIdentifier(let field) {
             return .failure(.invalidInput(hint: invalidIdentifierHint(for: field)))
+        } catch TaskService.Error.duplicateDisplayID {
+            return .failure(.internalError(hint: duplicateTaskIdentifierHint(from: json)))
+        } catch TaskService.Error.taskNotFound {
+            return .failure(.taskNotFound(hint: taskNotFoundHint(from: json)))
         } catch {
-            return .failure(.taskNotFound(
-                hint: "Provide either displayId (integer) or taskId (UUID)"
-            ))
+            return .failure(.internalError(hint: "Failed to look up task: \(error)"))
         }
+    }
+
+    /// Builds an actionable hint for a genuine task lookup miss. Display-ID
+    /// misses echo the supplied value as required by req 17.5; UUID misses
+    /// retain the established generic identifier hint.
+    static func taskNotFoundHint(from json: [String: Any]) -> String {
+        if let displayId = parseIntValue(json["displayId"]) {
+            return "No task with displayId \(displayId)"
+        }
+        return "Provide either displayId (integer) or taskId (UUID)"
+    }
+
+    /// Hint for a `displayId` matched by more than one task. CloudKit cannot enforce
+    /// unique display IDs, so the store — not the request — is at fault, and the fix
+    /// is display-ID maintenance rather than a corrected identifier. Reported as
+    /// INTERNAL_ERROR to match `mapMilestoneError` and `QueryTasksIntent`. [T-1097, T-1837]
+    static func duplicateTaskIdentifierHint(from json: [String: Any]) -> String {
+        guard let displayId = parseIntValue(json["displayId"]) else {
+            return "A duplicate task identifier was detected"
+        }
+        return "Duplicate task identifier for displayId \(displayId)"
     }
 
     /// Field-specific hint for an `invalidIdentifier` rejection. [T-808]
@@ -181,7 +227,12 @@ nonisolated enum IntentHelpers {
             return resolveMilestoneByDisplayId(json, milestoneService: milestoneService)
         } else if json["milestoneId"] != nil {
             return resolveMilestoneById(json, milestoneService: milestoneService)
-        } else if let name = json["name"] as? String {
+        } else if let rawName = json["name"] {
+            // A present-but-non-string "name" must be rejected here; otherwise `as? String`
+            // swallows it and the caller gets the generic "Provide ... or name" hint. [T-1572]
+            guard let name = rawName as? String else {
+                return .failure(.invalidInput(hint: "name must be a string"))
+            }
             return resolveMilestoneByName(
                 name, json: json,
                 milestoneService: milestoneService, projectService: projectService
@@ -202,8 +253,12 @@ nonisolated enum IntentHelpers {
             return .success(try milestoneService.findByDisplayID(displayId))
         } catch MilestoneService.Error.duplicateDisplayID {
             return .failure(.internalError(hint: "Duplicate milestone identifier for displayId \(displayId)"))
-        } catch {
+        } catch MilestoneService.Error.milestoneNotFound {
             return .failure(.milestoneNotFound(hint: "No milestone with displayId \(displayId)"))
+        } catch let error as MilestoneService.Error {
+            return .failure(mapMilestoneError(error))
+        } catch {
+            return .failure(.internalError(hint: "Failed to look up milestone: \(error)"))
         }
     }
 
@@ -219,9 +274,13 @@ nonisolated enum IntentHelpers {
         case .success(let uuid?):
             do {
                 return .success(try milestoneService.findByID(uuid))
-            } catch {
+            } catch MilestoneService.Error.milestoneNotFound {
                 let idStr = json["milestoneId"] as? String ?? "unknown"
                 return .failure(.milestoneNotFound(hint: "No milestone with ID \(idStr)"))
+            } catch let error as MilestoneService.Error {
+                return .failure(mapMilestoneError(error))
+            } catch {
+                return .failure(.internalError(hint: "Failed to look up milestone: \(error)"))
             }
         }
     }
@@ -237,6 +296,13 @@ nonisolated enum IntentHelpers {
         switch validateUUIDField("projectId", in: json) {
         case .failure(let error): return .failure(error)
         case .success(let projectId):
+            // A present-but-non-string "project" must be rejected here when no
+            // projectId was supplied; otherwise `as? String` swallows it and the
+            // caller gets the generic project/no-identifier error instead of the
+            // field-specific INVALID_INPUT used by related paths. [T-1592]
+            if projectId == nil, let rawProject = json["project"], !(rawProject is String) {
+                return .failure(.invalidInput(hint: "project must be a string"))
+            }
             let projectName = json["project"] as? String
             let lookupResult = projectService.findProject(id: projectId, name: projectName)
             guard case .success(let project) = lookupResult else {
@@ -245,12 +311,20 @@ nonisolated enum IntentHelpers {
                 }
                 return .failure(.invalidInput(hint: "Project required for name-based lookup"))
             }
-            guard let found = milestoneService.findByName(name, in: project) else {
-                return .failure(.milestoneNotFound(
-                    hint: "No milestone named '\(name)' in project '\(project.name)'"
+            do {
+                guard let found = try milestoneService.findByName(name, in: project) else {
+                    return .failure(.milestoneNotFound(
+                        hint: "No milestone named '\(name)' in project '\(project.name)'"
+                    ))
+                }
+                return .success(found)
+            } catch MilestoneService.Error.ambiguousName {
+                return .failure(.ambiguousMilestone(
+                    hint: "Multiple milestones named '\(name)' exist in project '\(project.name)'"
                 ))
+            } catch {
+                return .failure(.internalError(hint: "Failed to look up milestone: \(error)"))
             }
-            return .success(found)
         }
     }
 
@@ -374,30 +448,42 @@ nonisolated enum IntentHelpers {
             } catch let error as MilestoneService.Error {
                 return mapMilestoneError(error).json
             } catch {
-                return IntentError.milestoneNotFound(
-                    hint: "No milestone with displayId \(milestoneDisplayId)"
-                ).json
+                return IntentError.internalError(hint: "Failed to assign milestone").json
             }
         } else if let milestoneName = json["milestone"] as? String {
-            guard let project = task.project else {
-                return IntentError.invalidInput(
-                    hint: "Task must belong to a project before assigning a milestone"
-                ).json
-            }
-            guard let milestone = milestoneService.findByName(milestoneName, in: project) else {
-                return IntentError.milestoneNotFound(
-                    hint: "No milestone named '\(milestoneName)' in project '\(project.name)'"
-                ).json
-            }
-            do {
-                try milestoneService.setMilestone(milestone, on: task)
-            } catch let error as MilestoneService.Error {
-                return mapMilestoneError(error).json
-            } catch {
-                return IntentError.invalidInput(hint: "Failed to assign milestone").json
-            }
+            return assignMilestone(named: milestoneName, to: task, using: milestoneService)
         }
         return nil
+    }
+
+    @MainActor
+    private static func assignMilestone(
+        named name: String,
+        to task: TransitTask,
+        using milestoneService: MilestoneService
+    ) -> String? {
+        guard let project = task.project else {
+            return IntentError.invalidInput(
+                hint: "Task must belong to a project before assigning a milestone"
+            ).json
+        }
+        do {
+            guard let milestone = try milestoneService.findByName(name, in: project) else {
+                return IntentError.milestoneNotFound(
+                    hint: "No milestone named '\(name)' in project '\(project.name)'"
+                ).json
+            }
+            try milestoneService.setMilestone(milestone, on: task)
+            return nil
+        } catch MilestoneService.Error.ambiguousName {
+            return IntentError.ambiguousMilestone(
+                hint: "Multiple milestones named '\(name)' exist in project '\(project.name)'"
+            ).json
+        } catch let error as MilestoneService.Error {
+            return mapMilestoneError(error).json
+        } catch {
+            return IntentError.internalError(hint: "Failed to look up milestone: \(error)").json
+        }
     }
 }
 // swiftlint:enable type_body_length file_length

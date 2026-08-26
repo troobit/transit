@@ -13,6 +13,8 @@ final class DisplayIDMaintenanceService {
     private let milestoneAllocator: DisplayIDAllocator
     private let commentService: CommentService
     private let clock: () -> Date
+    private let lookup: DisplayIDRecordLookup
+    private let usedDisplayIDs: UsedDisplayIDs
 
     /// Single-flight guard for `reassignDuplicates`. Mutated only on @MainActor.
     private var isReassigning = false
@@ -22,13 +24,19 @@ final class DisplayIDMaintenanceService {
         taskAllocator: DisplayIDAllocator,
         milestoneAllocator: DisplayIDAllocator,
         commentService: CommentService,
-        clock: @escaping () -> Date = { Date.now }
+        clock: @escaping () -> Date = { Date.now },
+        usedIDFetcher: (any ModelFetching)? = nil
     ) {
         self.modelContext = modelContext
         self.taskAllocator = taskAllocator
         self.milestoneAllocator = milestoneAllocator
         self.commentService = commentService
         self.clock = clock
+        self.lookup = DisplayIDRecordLookup(modelContext: modelContext)
+        self.usedDisplayIDs = UsedDisplayIDs(
+            modelContext: modelContext,
+            liveFetcher: usedIDFetcher ?? modelContext
+        )
     }
 
     // MARK: - Scan
@@ -147,10 +155,10 @@ final class DisplayIDMaintenanceService {
 
         // Counter advance per type, independent. A failure aborts that type only.
         let taskAdvance = await advanceCounterIfNeeded(
-            store: taskAllocator.counterStore, sampledMax: taskMax
+            allocator: taskAllocator, sampledMax: taskMax
         )
         let milestoneAdvance = await advanceCounterIfNeeded(
-            store: milestoneAllocator.counterStore, sampledMax: milestoneMax
+            allocator: milestoneAllocator, sampledMax: milestoneMax
         )
 
         var groupResults: [GroupResult] = []
@@ -202,12 +210,29 @@ final class DisplayIDMaintenanceService {
         return await reassignMilestoneGroup(displayId: group.displayId, winner: winner, losers: losers)
     }
 
+    /// Message surfaced when a loser's committed display ID no longer matches the
+    /// scanned value — including when the record is gone. Reported by both the
+    /// pre-allocation and post-allocation probes.
+    static let staleIdMessage = "Display ID changed since scan"
+
+    /// Message surfaced per group when duplicate cleanup is attempted with iCloud Sync
+    /// off. Reassignment needs a fresh ID from the CloudKit counter, which is off limits
+    /// in that mode (T-1797), so the run reports rather than silently doing nothing.
+    static let cloudSyncInactiveWarning = """
+        iCloud Sync is off, so the display ID counter is unavailable. Turn iCloud Sync on, \
+        quit and reopen Transit, then run maintenance again.
+        """
+
     /// Advances the counter to `sampledMax + 1` if `sampledMax` is non-nil.
     /// Returns nil when there are no records of that type (no fence needed).
     private func advanceCounterIfNeeded(
-        store: DisplayIDAllocator.CounterStore, sampledMax: Int?
+        allocator: DisplayIDAllocator, sampledMax: Int?
     ) async -> CounterAdvanceEntry? {
         guard let sampledMax else { return nil }
+        guard allocator.isCloudSyncActive else {
+            return CounterAdvanceEntry(advancedTo: nil, warning: Self.cloudSyncInactiveWarning)
+        }
+        let store = allocator.counterStore
         let target = sampledMax + 1
         do {
             try await store.advanceCounter(toAtLeast: target)
@@ -247,28 +272,31 @@ final class DisplayIDMaintenanceService {
     }
 
     private func reassignTaskLoser(loser: RecordRef, displayId: Int) async -> LoserOutcome {
-        guard let loserTask = fetchTask(id: loser.id) else {
+        guard let loserTask = lookup.task(id: loser.id) else {
             return .failed(GroupFailure(code: .staleId, message: "Task not found"))
         }
-        // SwiftData has no per-object refresh; a transient context reads the committed
-        // store value directly, bypassing the registered-object snapshot (T-1061).
-        guard let storedId = storedTaskDisplayId(id: loser.id) else {
-            return .failed(GroupFailure(code: .staleId, message: "Display ID changed since scan"))
-        }
-        if storedId != displayId {
-            return .failed(GroupFailure(code: .staleId, message: "Display ID changed since scan"))
+        guard lookup.storedTaskDisplayId(id: loser.id) == displayId else {
+            return .failed(GroupFailure(code: .staleId, message: Self.staleIdMessage))
         }
         let newId: Int
         do {
-            newId = try await taskAllocator.allocateNextID()
+            // Exclude every committed ID, not just the duplicate being repaired: the
+            // counter-advance fence above can be undone by a stale counter read, and
+            // handing back an in-use ID would trade one collision for another (T-1766).
+            newId = try await taskAllocator.allocateNextID(excluding: { try self.usedDisplayIDs.tasks() })
         } catch {
             return .failed(GroupFailure(code: .allocationFailed, message: error.localizedDescription))
         }
+        // Allocation suspends, so the committed-ID probe above can expire while
+        // waiting. Re-probe after the final await and adjacent to the write; a
+        // skipped counter value is safer than overwriting a peer repair (T-2019).
+        guard lookup.storedTaskDisplayId(id: loser.id) == displayId else {
+            return .failed(GroupFailure(code: .staleId, message: Self.staleIdMessage))
+        }
         loserTask.permanentDisplayId = newId
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
         } catch {
-            modelContext.safeRollback()
             return .failed(GroupFailure(code: .saveFailed, message: error.localizedDescription))
         }
         let commentWarning = appendAuditComment(to: loserTask, oldId: displayId, newId: newId)
@@ -302,34 +330,36 @@ final class DisplayIDMaintenanceService {
 
         for loser in losers {
             // Re-fetch to pick up any peer-merged changes since the scan.
-            guard let loserMilestone = fetchMilestone(id: loser.id) else {
+            guard let loserMilestone = lookup.milestone(id: loser.id) else {
                 failure = GroupFailure(code: .staleId, message: "Milestone not found")
                 break
             }
-            // See `reassignTaskLoser` (T-1061).
-            guard let storedId = storedMilestoneDisplayId(id: loser.id) else {
-                failure = GroupFailure(code: .staleId, message: "Display ID changed since scan")
-                break
-            }
-            if storedId != displayId {
-                failure = GroupFailure(code: .staleId, message: "Display ID changed since scan")
+            guard lookup.storedMilestoneDisplayId(id: loser.id) == displayId else {
+                failure = GroupFailure(code: .staleId, message: Self.staleIdMessage)
                 break
             }
 
             let newId: Int
             do {
-                newId = try await milestoneAllocator.allocateNextID()
+                // See `reassignTaskLoser` (T-1766).
+                newId = try await milestoneAllocator
+                    .allocateNextID(excluding: { try self.usedDisplayIDs.milestones() })
             } catch {
                 failure = GroupFailure(code: .allocationFailed, message: error.localizedDescription)
                 break
             }
 
+            // `allocateNextID` is the final suspension point. Validate the
+            // committed loser again before mutating the scan-time object (T-2019).
+            guard lookup.storedMilestoneDisplayId(id: loser.id) == displayId else {
+                failure = GroupFailure(code: .staleId, message: Self.staleIdMessage)
+                break
+            }
             let previousId = displayId
             loserMilestone.permanentDisplayId = newId
             do {
-                try modelContext.save()
+                try modelContext.saveOrRollback()
             } catch {
-                modelContext.safeRollback()
                 failure = GroupFailure(code: .saveFailed, message: error.localizedDescription)
                 break
             }
@@ -345,30 +375,6 @@ final class DisplayIDMaintenanceService {
             type: .milestone, displayId: displayId,
             winner: winner, reassignments: entries, failure: failure
         )
-    }
-
-    private func fetchTask(id: UUID) -> TransitTask? {
-        let descriptor = FetchDescriptor<TransitTask>(predicate: #Predicate { $0.id == id })
-        return try? modelContext.fetch(descriptor).first
-    }
-
-    private func fetchMilestone(id: UUID) -> Milestone? {
-        let descriptor = FetchDescriptor<Milestone>(predicate: #Predicate { $0.id == id })
-        return try? modelContext.fetch(descriptor).first
-    }
-
-    // Reads loser's committed permanentDisplayId via a transient context (T-1061).
-    private func storedTaskDisplayId(id: UUID) -> Int? {
-        let descriptor = FetchDescriptor<TransitTask>(predicate: #Predicate { $0.id == id })
-        let probe = ModelContext(modelContext.container)
-        return (try? probe.fetch(descriptor).first)?.permanentDisplayId
-    }
-
-    // Milestone companion to `storedTaskDisplayId` (T-1061).
-    private func storedMilestoneDisplayId(id: UUID) -> Int? {
-        let descriptor = FetchDescriptor<Milestone>(predicate: #Predicate { $0.id == id })
-        let probe = ModelContext(modelContext.container)
-        return (try? probe.fetch(descriptor).first)?.permanentDisplayId
     }
 
     private func formattedToday() -> String {

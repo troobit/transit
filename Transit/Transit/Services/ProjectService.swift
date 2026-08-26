@@ -7,6 +7,7 @@ import SwiftData
 enum ProjectLookupError: Error {
     case notFound(hint: String)
     case ambiguous(hint: String)
+    case storageFailure(hint: String)
     case noIdentifier
 }
 
@@ -22,8 +23,14 @@ final class ProjectService {
 
     private let modelContext: ModelContext
 
-    init(modelContext: ModelContext) {
+    /// Store reads for project lookup and name-uniqueness invariants. Separate from
+    /// `modelContext` only so tests can inject a failing fetch (T-1614); production
+    /// always passes the same context.
+    private let fetcher: any ModelFetching
+
+    init(modelContext: ModelContext, fetcher: (any ModelFetching)? = nil) {
         self.modelContext = modelContext
+        self.fetcher = fetcher ?? modelContext
     }
 
     // MARK: - Creation
@@ -32,24 +39,19 @@ final class ProjectService {
     ///
     /// Throws `ProjectMutationError.invalidName` if the trimmed name is empty,
     /// or `ProjectMutationError.duplicateName` if a project with the same
-    /// name (case-insensitive) already exists.
+    /// name (case-insensitive) already exists. Rethrows the underlying storage
+    /// error when the duplicate check itself cannot be read (T-1614).
     @discardableResult
     func createProject(name: String, description: String, gitRepo: String?, colorHex: String) throws -> Project {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             throw ProjectMutationError.invalidName
         }
-        if projectNameExists(trimmedName) {
+        if try projectNameExists(trimmedName) {
             throw ProjectMutationError.duplicateName(trimmedName)
         }
         let project = Project(name: trimmedName, description: description, gitRepo: gitRepo, colorHex: colorHex)
-        modelContext.insert(project)
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.delete(project)
-            throw error
-        }
+        try modelContext.insertOrDelete(project)
         return project
     }
 
@@ -77,19 +79,14 @@ final class ProjectService {
         guard !trimmedName.isEmpty else {
             throw ProjectMutationError.invalidName
         }
-        if projectNameExists(trimmedName, excluding: project.id) {
+        if try projectNameExists(trimmedName, excluding: project.id) {
             throw ProjectMutationError.duplicateName(trimmedName)
         }
         project.name = trimmedName
         project.projectDescription = description
         project.gitRepo = gitRepo
         project.colorHex = colorHex
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.safeRollback()
-            throw error
-        }
+        try modelContext.saveOrRollback()
     }
 
     // MARK: - Lookup
@@ -106,10 +103,14 @@ final class ProjectService {
             let descriptor = FetchDescriptor<Project>(
                 predicate: #Predicate { $0.id == id }
             )
-            guard let project = try? modelContext.fetch(descriptor).first else {
-                return .failure(.notFound(hint: "No project with ID \(id.uuidString)"))
+            do {
+                guard let project = try fetcher.fetch(descriptor).first else {
+                    return .failure(.notFound(hint: "No project with ID \(id.uuidString)"))
+                }
+                return .success(project)
+            } catch {
+                return .failure(.storageFailure(hint: "Failed to fetch project: \(error)"))
             }
-            return .success(project)
         }
 
         if let rawName = name {
@@ -118,7 +119,12 @@ final class ProjectService {
             // arbitrary case-insensitive equality. Fetch all and filter in memory
             // for exact case-insensitive match (project count is small).
             let descriptor = FetchDescriptor<Project>()
-            let allProjects = (try? modelContext.fetch(descriptor)) ?? []
+            let allProjects: [Project]
+            do {
+                allProjects = try fetcher.fetch(descriptor)
+            } catch {
+                return .failure(.storageFailure(hint: "Failed to fetch projects: \(error)"))
+            }
             let matches = allProjects.filter {
                 $0.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame
             }
@@ -143,10 +149,15 @@ final class ProjectService {
     /// When `excluding` is provided, the project with that ID is ignored — this
     /// supports the rename scenario where the project's own current name should
     /// not count as a conflict.
-    func projectNameExists(_ name: String, excluding projectId: UUID? = nil) -> Bool {
+    ///
+    /// Throws the underlying storage error when the projects cannot be read.
+    /// CloudKit-backed SwiftData forbids `@Attribute(.unique)`, so this check *is*
+    /// the uniqueness invariant — reporting `false` for an unreadable store would
+    /// let create/rename commit a duplicate name with nothing underneath to stop
+    /// it (T-1614).
+    func projectNameExists(_ name: String, excluding projectId: UUID? = nil) throws -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let descriptor = FetchDescriptor<Project>()
-        let allProjects = (try? modelContext.fetch(descriptor)) ?? []
+        let allProjects = try fetcher.fetch(FetchDescriptor<Project>())
         return allProjects.contains { project in
             if let projectId, project.id == projectId { return false }
             return project.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame
@@ -173,9 +184,12 @@ final class ProjectService {
     }
 
     /// Returns true if at least one project exists.
-    func hasAnyProjects() -> Bool {
+    ///
+    /// Throws the underlying storage error rather than treating an unreadable
+    /// project table as an empty database.
+    func hasAnyProjects() throws -> Bool {
         var descriptor = FetchDescriptor<Project>()
         descriptor.fetchLimit = 1
-        return ((try? modelContext.fetch(descriptor)) ?? []).isEmpty == false
+        return try fetcher.fetch(descriptor).isEmpty == false
     }
 }

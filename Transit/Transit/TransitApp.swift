@@ -53,24 +53,45 @@ struct TransitApp: App {
         let config: ModelConfiguration
         if isInert || Self.uiTestScenario != nil {
             config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+            // Test hosts bypass makeModelConfiguration, so record the mode explicitly —
+            // otherwise the display-ID subsystem would think CloudKit is live [T-1797].
+            syncManager.recordActiveCloudSync(false)
         } else {
             config = syncManager.makeModelConfiguration(schema: schema)
         }
         let containerResult = ContainerFactory.makeContainer(schema: schema, configuration: config)
+        // A fallback container is always CloudKit-free, even if the requested
+        // configuration enabled sync. Derive and record the effective mode only
+        // after the factory has selected the live container [T-1936].
+        let cloudSyncActive = CloudSyncBootstrap.effectiveActiveCloudSync(
+            requestedCloudSyncActive: syncManager.isCloudSyncActive,
+            containerOutcome: containerResult
+        )
+        syncManager.recordActiveCloudSync(cloudSyncActive)
         let container = containerResult.container
         self.container = container
         self.containerError = containerResult.error
         _showContainerError = State(initialValue: containerResult.error != nil)
+
+        // Single persistence-availability signal, derived once from the container outcome and
+        // consulted by both automation surfaces. The in-app alert above only reaches an
+        // interactive user; MCP clients and Shortcuts/CLI callers rely on this flag to learn
+        // that their writes would not survive a restart [T-1818, T-1836].
+        let persistence = PersistenceAvailability.shared
+        persistence.update(from: containerResult)
 
         if !isInert && Self.uiTestScenario == nil && containerResult.error == nil {
             syncManager.initializeCloudKitSchemaIfNeeded(container: container)
         }
 
         let context = container.mainContext
-        let allocator = DisplayIDAllocator()
+        let allocator = DisplayIDAllocator(isCloudSyncActive: cloudSyncActive)
         self.displayIDAllocator = allocator
 
-        let milestoneAllocator = DisplayIDAllocator(counterRecordName: "milestone-counter")
+        let milestoneAllocator = DisplayIDAllocator(
+            counterRecordName: "milestone-counter",
+            isCloudSyncActive: cloudSyncActive
+        )
         self.milestoneIDAllocator = milestoneAllocator
 
         let taskService = TaskService(modelContext: context, displayIDAllocator: allocator)
@@ -88,9 +109,13 @@ struct TransitApp: App {
             // Wire up connectivity restore to trigger display ID promotion.
             // The closure is @MainActor @Sendable, and context (container.mainContext)
             // is MainActor-isolated, so it can be captured directly.
-            connectivityMonitor.onRestore = { @Sendable in
-                await allocator.promoteProvisionalTasks(in: context)
-                await milestoneService.promoteProvisionalMilestones()
+            // Only wired when the container is CloudKit-backed: with sync off, regaining
+            // connectivity must not start reaching for the CloudKit counter [T-1797].
+            if cloudSyncActive {
+                connectivityMonitor.onRestore = { @Sendable in
+                    await allocator.promoteProvisionalTasks(in: context)
+                    await milestoneService.promoteProvisionalMilestones()
+                }
             }
             connectivityMonitor.start()
         }
@@ -124,7 +149,8 @@ struct TransitApp: App {
         let mcpToolHandler = MCPToolHandler(
             taskService: taskService, projectService: projectService,
             commentService: commentService, milestoneService: milestoneService,
-            maintenanceService: maintenanceService, settings: mcpSettings
+            maintenanceService: maintenanceService, settings: mcpSettings,
+            persistence: persistence
         )
         self.mcpServer = MCPServer(toolHandler: mcpToolHandler)
         #endif
@@ -185,7 +211,7 @@ struct TransitApp: App {
             #if os(macOS)
             .environment(mcpSettings)
             .environment(mcpServer)
-            .task { startMCPServerIfEnabled() }
+            .task { await startMCPServerIfEnabled() }
             #endif
             .task { seedUITestDataIfNeeded() }
             .alert(
@@ -258,10 +284,10 @@ struct TransitApp: App {
     // MARK: - MCP Server
 
     #if os(macOS)
-    private func startMCPServerIfEnabled() {
+    private func startMCPServerIfEnabled() async {
         // Skip MCP server in unit test host to avoid port conflicts across test runs
         guard mcpSettings.isEnabled, !Self.isUnitTestHost else { return }
-        mcpServer.start(port: mcpSettings.port)
+        await mcpServer.start(port: mcpSettings.port)
         syncManager.startHeartbeat(context: container.mainContext)
     }
     #endif

@@ -8,11 +8,11 @@ struct AddTaskSheet: View {
     // widening is incidental, so do not re-tighten these to `private`.
     @Environment(TaskService.self) var taskService
     @Environment(ProjectService.self) private var projectService
-    @Environment(MilestoneService.self) var milestoneService
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) var dismiss
     @Environment(\.resolvedTheme) private var resolvedTheme
     @Query(sort: \Project.name) private var projects: [Project]
+    @Query(sort: \Milestone.name) private var milestones: [Milestone]
 
     @State var name = ""
     @State var taskDescription = ""
@@ -21,8 +21,23 @@ struct AddTaskSheet: View {
     @State private var selectedProjectID: UUID?
     @State var selectedMilestone: Milestone?
     @State private var selectedDetent: PresentationDetent = .large
-    @State var isSaving = false
+    @State var saveLifecycle = AddTaskSaveLifecycle()
+    @State var saveTask: Task<Void, Never>?
     @State var errorMessage: String?
+
+    var isSaving: Bool {
+        saveLifecycle.blocksDismissal
+    }
+
+    /// This remains disabled while a prior cancellation unwinds so a newly
+    /// presented form cannot accept a Save action that cannot start yet.
+    var isSaveActionDisabled: Bool {
+        saveLifecycle.blocksSaveAction
+    }
+
+    var saveButtonTitle: String {
+        saveLifecycle.isCancellationPending ? "Cancelling…" : "Save"
+    }
 
     var selectedProject: Project? {
         guard let id = selectedProjectID else { return nil }
@@ -31,7 +46,9 @@ struct AddTaskSheet: View {
 
     private var openMilestones: [Milestone] {
         guard let project = selectedProject else { return [] }
-        return milestoneService.milestonesForProject(project, status: .open)
+        return milestones.filter {
+            $0.project?.id == project.id && $0.status == .open
+        }
     }
 
     private var canSave: Bool {
@@ -66,15 +83,15 @@ struct AddTaskSheet: View {
                 #endif
                 ToolbarItem(placement: .confirmationAction) {
                     #if os(macOS)
-                    Button("Save") {
-                        Task { await save() }
+                    Button(saveButtonTitle) {
+                        save()
                     }
-                    .disabled(!canSave || isSaving)
+                    .disabled(!canSave || isSaveActionDisabled)
                     #else
-                    Button("Save", systemImage: "checkmark") {
-                        Task { await save() }
+                    Button(saveButtonTitle, systemImage: "checkmark") {
+                        save()
                     }
-                    .disabled(!canSave || isSaving)
+                    .disabled(!canSave || isSaveActionDisabled)
                     #endif
                 }
             }
@@ -103,6 +120,15 @@ struct AddTaskSheet: View {
             }
             #endif
         }
+        .onChange(of: openMilestones.map(\.id), initial: true) { _, availableMilestoneIDs in
+            if AddTaskMilestoneSelectionLogic.shouldClearSelection(
+                selectedMilestoneID: selectedMilestone?.id,
+                availableMilestoneIDs: availableMilestoneIDs
+            ) {
+                selectedMilestone = nil
+            }
+        }
+        .onDisappear { cancelSaveForDisappearance() }
     }
 
     // MARK: - iOS Layout
@@ -263,7 +289,9 @@ struct AddTaskSheet: View {
             from: projects, current: selectedProjectID
         )
         errorMessage = nil
-        isSaving = false
+        // Reset form fields for every presentation. A pending cancellation still
+        // owns its task handle, so this leaves Save disabled until it settles.
+        saveLifecycle.resetAfterSuccessfulDismissal()
     }
     #endif
 
@@ -308,5 +336,18 @@ enum AddTaskFormResetLogic {
             return current
         }
         return projects.first?.id
+    }
+}
+
+/// Decides whether an Add Task milestone selection remains representable by the
+/// picker. Unlike task editing, creation has no existing terminal assignment to
+/// preserve, so an option that leaves the open set must be cleared from state.
+enum AddTaskMilestoneSelectionLogic {
+    static func shouldClearSelection(
+        selectedMilestoneID: UUID?,
+        availableMilestoneIDs: [UUID]
+    ) -> Bool {
+        guard let selectedMilestoneID else { return false }
+        return !availableMilestoneIDs.contains(selectedMilestoneID)
     }
 }

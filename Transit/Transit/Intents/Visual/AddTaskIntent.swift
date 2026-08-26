@@ -59,15 +59,32 @@ struct AddTaskIntent: AppIntent {
         name: String,
         taskDescription: String?,
         type: TaskType,
-        project: ProjectEntity,
-        services: Services
+        project: ProjectEntity?,
+        services: Services,
+        persistence: PersistenceAvailability = .shared
     ) async throws -> TaskCreationResult {
+        // Refuse to write while the in-memory fallback container is active [T-1836].
+        guard !persistence.isFallbackStorageActive else {
+            throw VisualIntentError.persistenceUnavailable
+        }
+
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             throw VisualIntentError.invalidInput("Name is required.")
         }
 
-        guard services.projectService.hasAnyProjects() else {
+        // Keep no selection distinct from a stale entity so the latter can report
+        // PROJECT_NOT_FOUND even when the deleted project was the last one.
+        guard let project else {
+            let hasProjects: Bool
+            do {
+                hasProjects = try services.projectService.hasAnyProjects()
+            } catch {
+                throw VisualIntentError.storageFailure("Failed to fetch projects: \(error)")
+            }
+            if hasProjects {
+                throw VisualIntentError.invalidInput("Project is required.")
+            }
             throw VisualIntentError.noProjects
         }
 
@@ -75,6 +92,8 @@ struct AddTaskIntent: AppIntent {
         switch services.projectService.findProject(id: project.projectId) {
         case .success(let existingProject):
             resolvedProject = existingProject
+        case .failure(.storageFailure(let hint)):
+            throw VisualIntentError.storageFailure(hint)
         case .failure:
             throw VisualIntentError.projectNotFound(
                 "Selected project no longer exists."

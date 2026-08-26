@@ -4,42 +4,35 @@ import SwiftData
 /// Coordinates task creation, status changes, and lookups. Uses StatusEngine
 /// for all status transitions and DisplayIDAllocator for display ID assignment.
 @MainActor @Observable
-// swiftlint:disable:next type_body_length
 final class TaskService {
-
-    enum Error: Swift.Error, LocalizedError, Equatable {
-        case invalidName
-        case taskNotFound
-        case projectNotFound
-        case duplicateDisplayID
-        case restoreRequiresAbandonedTask
-        /// Identifier key present but malformed; field name surfaces a field-specific INVALID_INPUT [T-808]
-        case invalidIdentifier(field: String)
-
-        var errorDescription: String? {
-            switch self {
-            case .invalidName:
-                "Task name cannot be empty."
-            case .taskNotFound:
-                "The specified task could not be found."
-            case .projectNotFound:
-                "The selected project could not be found."
-            case .duplicateDisplayID:
-                "A duplicate task identifier was detected."
-            case .restoreRequiresAbandonedTask:
-                "Only abandoned tasks can be restored."
-            case .invalidIdentifier(let field):
-                "The supplied \(field) is not a valid task identifier."
-            }
-        }
-    }
 
     private let modelContext: ModelContext
     private let displayIDAllocator: DisplayIDAllocator
+    private let createSave: (ModelContext) throws -> Void
+    private let statusSave: (ModelContext) throws -> Void
 
-    init(modelContext: ModelContext, displayIDAllocator: DisplayIDAllocator) {
+    /// Store reads for direct task lookups and display-ID collision guards. Tests
+    /// inject a failing fetcher while retaining a writable model context, so
+    /// automation surfaces can prove storage failures are not caller errors.
+    private let fetcher: any ModelFetching
+    private let usedDisplayIDs: UsedDisplayIDs
+
+    init(
+        modelContext: ModelContext,
+        displayIDAllocator: DisplayIDAllocator,
+        fetcher: (any ModelFetching)? = nil,
+        createSave: @escaping (ModelContext) throws -> Void = { try $0.save() },
+        statusSave: @escaping (ModelContext) throws -> Void = { try $0.save() }
+    ) {
         self.modelContext = modelContext
         self.displayIDAllocator = displayIDAllocator
+        self.fetcher = fetcher ?? modelContext
+        self.usedDisplayIDs = UsedDisplayIDs(
+            modelContext: modelContext,
+            liveFetcher: self.fetcher
+        )
+        self.createSave = createSave
+        self.statusSave = statusSave
     }
 
     // MARK: - Task Creation
@@ -54,7 +47,8 @@ final class TaskService {
         type: TaskType,
         projectID: UUID,
         metadata: [String: String]? = nil,
-        priority: TaskPriority = .medium
+        priority: TaskPriority = .medium,
+        milestone: Milestone? = nil
     ) async throws -> TransitTask {
         let descriptor = FetchDescriptor<Project>(
             predicate: #Predicate { $0.id == projectID }
@@ -68,12 +62,16 @@ final class TaskService {
             type: type,
             project: project,
             metadata: metadata,
-            priority: priority
+            priority: priority,
+            milestone: milestone
         )
     }
 
-    /// Creates a new task in `.idea` status. Attempts to allocate a permanent
-    /// display ID from CloudKit; falls back to provisional on failure.
+    /// Creates a new task in `.idea` status. The optional milestone is validated
+    /// and attached before insertion so the aggregate is persisted in one save.
+    /// Attempts to allocate a permanent display ID from CloudKit; falls back to
+    /// provisional on failure. `createSave` is injectable for surface-level
+    /// persistence failure tests.
     @discardableResult
     func createTask(
         name: String,
@@ -82,11 +80,19 @@ final class TaskService {
         project: Project,
         metadata: [String: String]? = nil,
         priority: TaskPriority = .medium,
-        save: (ModelContext) throws -> Void = { try $0.save() }
+        milestone: Milestone? = nil,
+        save: ((ModelContext) throws -> Void)? = nil
     ) async throws -> TransitTask {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             throw Error.invalidName
+        }
+
+        // Keep this validation at the aggregate boundary even though automation
+        // surfaces pre-validate resolved milestones: direct UI and future callers
+        // must not allocate an ID or insert a cross-project relationship.
+        if let milestone, milestone.project?.id != project.id {
+            throw Error.milestoneProjectMismatch
         }
 
         let displayID: DisplayID
@@ -96,11 +102,35 @@ final class TaskService {
             // concurrent create that committed just before us — so the allocator
             // never hands back an in-use ID even against a stale counter read
             // (T-1395).
-            let id = try await displayIDAllocator.allocateNextID(excluding: { self.usedDisplayIDs() })
+            let id = try await displayIDAllocator.allocateNextID(excluding: { try self.usedDisplayIDs.tasks() })
             displayID = .permanent(id)
+        } catch let error as CancellationError {
+            // The allocation gate propagates CancellationError when this caller is
+            // cancelled while waiting for an ID (T-1395). Cancellation must abort the
+            // create before any insert/save so a cancelled request never mutates
+            // persistent state — only genuine CloudKit/offline failures fall back to
+            // a provisional ID (T-1426).
+            throw error
+        } catch DisplayIDAllocator.Error.usedIDLookupFailed(let description) {
+            // The local store could not be read, so the collision guard never ran.
+            // That is not the offline condition provisional IDs exist for, and a
+            // provisional ID would hide a broken store behind a normal-looking
+            // create — surface it instead (T-1621).
+            throw DisplayIDAllocator.Error.usedIDLookupFailed(description: description)
         } catch {
             displayID = .provisional
         }
+
+        // Counter stores are not required to cooperate with Swift cancellation.
+        // Re-check after allocation handling and immediately before constructing
+        // and inserting the model so a successfully allocated ID cannot turn a
+        // cancelled operation into a persisted task (T-1765).
+        try Task.checkCancellation()
+        try TaskCreationMilestoneValidator.validate(
+            milestone,
+            projectID: project.id,
+            in: modelContext
+        )
 
         let task = TransitTask(
             name: trimmedName,
@@ -112,14 +142,9 @@ final class TaskService {
             priority: priority
         )
         StatusEngine.initializeNewTask(task)
+        task.milestone = milestone
 
-        modelContext.insert(task)
-        do {
-            try save(modelContext)
-        } catch {
-            modelContext.delete(task)
-            throw error
-        }
+        try modelContext.insertOrDelete(task, save: save ?? createSave)
         return task
     }
 
@@ -127,10 +152,11 @@ final class TaskService {
 
     /// Transitions a task to a new status via StatusEngine.
     /// When comment parameters are provided, creates a comment atomically
-    /// in the same save operation.
+    /// in the same save operation and returns that exact comment.
     /// Same-status updates are treated as no-ops so callers can safely retry
     /// or re-send the current status without mutating timestamps.
     /// Comments are always persisted regardless of whether the status changed.
+    @discardableResult
     func updateStatus(
         task: TransitTask,
         to newStatus: TaskStatus,
@@ -138,19 +164,19 @@ final class TaskService {
         commentAuthor: String? = nil,
         commentService: CommentService? = nil,
         save: Bool = true
-    ) throws {
+    ) throws -> Comment? {
         let statusChanged = task.status != newStatus
         let hasComment = comment.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
-        guard statusChanged || hasComment else { return }
+        guard statusChanged || hasComment else { return nil }
 
-        if statusChanged {
-            StatusEngine.applyTransition(task: task, to: newStatus)
-        }
-
+        var createdComment: Comment?
         do {
+            if statusChanged {
+                StatusEngine.applyTransition(task: task, to: newStatus)
+            }
             if let comment, !comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let commentAuthor, let commentService {
-                try commentService.addComment(
+                createdComment = try commentService.addComment(
                     to: task,
                     content: comment,
                     authorName: commentAuthor,
@@ -158,27 +184,26 @@ final class TaskService {
                     save: nil
                 )
             }
-
-            guard save else { return }
-
-            try modelContext.save()
+            if save {
+                try statusSave(modelContext)
+            }
         } catch {
-            // Note: all services share mainContext, so rollback discards all
-            // unsaved mutations on that context, not just this method's changes.
+            // A status update is an update, but its optional comment is a create.
+            // Delete the inserted model before rolling back so a failed save cannot
+            // leave a ghost comment that a later unrelated save would persist.
+            if let createdComment {
+                modelContext.delete(createdComment)
+            }
             modelContext.safeRollback()
             throw error
         }
+        return createdComment
     }
 
     /// Moves a task to `.abandoned` status.
     func abandon(task: TransitTask) throws {
         StatusEngine.applyTransition(task: task, to: .abandoned)
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.safeRollback()
-            throw error
-        }
+        try modelContext.saveOrRollback()
     }
 
     /// Restores an abandoned task back to `.idea` status.
@@ -187,12 +212,7 @@ final class TaskService {
             throw Error.restoreRequiresAbandonedTask
         }
         StatusEngine.applyTransition(task: task, to: .idea)
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.safeRollback()
-            throw error
-        }
+        try modelContext.saveOrRollback()
     }
 
     // MARK: - Project Management
@@ -205,14 +225,7 @@ final class TaskService {
         }
         task.project = newProject
 
-        guard save else { return }
-
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.safeRollback()
-            throw error
-        }
+        try modelContext.saveOrRollback(save: save)
     }
 
     // MARK: - Resolution
@@ -284,14 +297,7 @@ final class TaskService {
         if let metadata { task.metadata = metadata }
         if let priority { task.priority = priority }
 
-        guard save else { return }
-
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.safeRollback()
-            throw error
-        }
+        try modelContext.saveOrRollback(save: save)
     }
 
     // MARK: - Lookup
@@ -301,21 +307,10 @@ final class TaskService {
         let descriptor = FetchDescriptor<TransitTask>(
             predicate: #Predicate { $0.id == id }
         )
-        guard let task = try modelContext.fetch(descriptor).first else {
+        guard let task = try fetcher.fetch(descriptor).first else {
             throw Error.taskNotFound
         }
         return task
-    }
-
-    /// Returns the set of permanent display IDs already committed to the local
-    /// store. Used to keep newly allocated IDs collision-free (T-1395). Failures
-    /// degrade to an empty set so allocation still proceeds.
-    private func usedDisplayIDs() -> Set<Int> {
-        let descriptor = FetchDescriptor<TransitTask>(
-            predicate: #Predicate { $0.permanentDisplayId != nil }
-        )
-        guard let tasks = try? modelContext.fetch(descriptor) else { return [] }
-        return Set(tasks.compactMap(\.permanentDisplayId))
     }
 
     /// Finds a task by its permanent display ID. Throws on not-found or duplicates.
@@ -323,7 +318,7 @@ final class TaskService {
         let descriptor = FetchDescriptor<TransitTask>(
             predicate: #Predicate { $0.permanentDisplayId == displayId }
         )
-        let tasks = try modelContext.fetch(descriptor)
+        let tasks = try fetcher.fetch(descriptor)
 
         guard let first = tasks.first else {
             throw Error.taskNotFound
@@ -356,25 +351,14 @@ final class TaskService {
     /// Deletes a task and optionally saves the context.
     func deleteTask(_ task: TransitTask, save: Bool = true) throws {
         modelContext.delete(task)
-        guard save else { return }
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.safeRollback()
-            throw error
-        }
+        try modelContext.saveOrRollback(save: save)
     }
 
     // MARK: - Persistence
 
     /// Saves the model context. Rolls back on failure.
     func save() throws {
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.safeRollback()
-            throw error
-        }
+        try modelContext.saveOrRollback()
     }
 
     /// Reverts in-memory mutations on the model context. Used by handlers to

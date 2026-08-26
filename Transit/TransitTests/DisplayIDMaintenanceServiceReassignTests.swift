@@ -19,12 +19,154 @@ struct DisplayIDMaintenanceServiceReassignTests {
         let project: Project
     }
 
+    private struct GatedTestEnv {
+        let context: ModelContext
+        let service: DisplayIDMaintenanceService
+        let gateStore: AllocationGatedCounterStore
+        let project: Project
+    }
+
+    private func makeGatedEnv(gateTasks: Bool) throws -> GatedTestEnv {
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
+        // Reads 1–2 are the maintenance counter fence; read 3 is the
+        // loser's allocation, which is the T-2019 suspension point.
+        let gateStore = AllocationGatedCounterStore(gatedLoadNumber: 3)
+        let taskAllocator: DisplayIDAllocator
+        let milestoneAllocator: DisplayIDAllocator
+        if gateTasks {
+            taskAllocator = DisplayIDAllocator(store: gateStore)
+            milestoneAllocator = DisplayIDAllocator(store: InMemoryCounterStore())
+        } else {
+            taskAllocator = DisplayIDAllocator(store: InMemoryCounterStore())
+            milestoneAllocator = DisplayIDAllocator(store: gateStore)
+        }
+        let service = DisplayIDMaintenanceService(
+            modelContext: context,
+            taskAllocator: taskAllocator,
+            milestoneAllocator: milestoneAllocator,
+            commentService: CommentService(modelContext: context)
+        )
+        let project = Project(name: "Test", description: "", gitRepo: nil, colorHex: "#FF0000")
+        context.insert(project)
+        return GatedTestEnv(
+            context: context,
+            service: service,
+            gateStore: gateStore,
+            project: project
+        )
+    }
+
+    /// Regression for T-2019: a peer update committed while task ID allocation
+    /// is suspended must win. Cleanup reports stale-id and emits no false audit.
+    @Test func taskPeerUpdateDuringAllocationIsPreservedWithoutAuditComment() async throws {
+        let env = try makeGatedEnv(gateTasks: true)
+        let loserId = UUID()
+        let winner = TransitTask(
+            name: "Winner", type: .feature, project: env.project, displayID: .permanent(5)
+        )
+        winner.creationDate = Date(timeIntervalSince1970: 1000)
+        let loser = TransitTask(
+            name: "Loser", type: .feature, project: env.project, displayID: .permanent(5)
+        )
+        loser.id = loserId
+        loser.creationDate = Date(timeIntervalSince1970: 2000)
+        env.context.insert(winner)
+        env.context.insert(loser)
+        try env.context.save()
+
+        let peerContext = ModelContext(env.context.container)
+        let peerLoser = try #require(try peerContext.fetch(FetchDescriptor<TransitTask>(
+            predicate: #Predicate { $0.id == loserId }
+        )).first)
+
+        let maintenance = Task { @MainActor in
+            await env.service.reassignDuplicates()
+        }
+        #expect(await env.gateStore.waitUntilAllocationStarts(),
+                "Allocation never parked; the counter-call sequence changed")
+        do {
+            peerLoser.permanentDisplayId = 20
+            try peerContext.save()
+        } catch {
+            await env.gateStore.releaseAllocation()
+            _ = await maintenance.value
+            throw error
+        }
+        await env.gateStore.releaseAllocation()
+
+        let result = await maintenance.value
+        let group = try #require(result.groups.first(where: { $0.type == .task }))
+        #expect(group.failure?.code == .staleId)
+        #expect(group.reassignments.isEmpty)
+        // 100 was allocated and then deliberately skipped. Also proves the gate
+        // parked inside allocation rather than during the counter fence.
+        #expect(await env.gateStore.currentNextDisplayID() == 101,
+                "Allocation must have completed and its counter value been skipped")
+
+        let probe = ModelContext(env.context.container)
+        let storedLoser = try #require(try probe.fetch(FetchDescriptor<TransitTask>(
+            predicate: #Predicate { $0.id == loserId }
+        )).first)
+        #expect(storedLoser.permanentDisplayId == 20, "Peer-assigned task ID must be preserved")
+        #expect(try probe.fetch(FetchDescriptor<Transit.Comment>()).isEmpty,
+                "Stale cleanup must not emit an audit comment for a change it did not make")
+    }
+
+    /// Milestone companion to the gated T-2019 task regression.
+    @Test func milestonePeerUpdateDuringAllocationIsPreserved() async throws {
+        let env = try makeGatedEnv(gateTasks: false)
+        let loserId = UUID()
+        let winner = Milestone(name: "Winner", project: env.project, displayID: .permanent(7))
+        winner.creationDate = Date(timeIntervalSince1970: 1000)
+        let loser = Milestone(name: "Loser", project: env.project, displayID: .permanent(7))
+        loser.id = loserId
+        loser.creationDate = Date(timeIntervalSince1970: 2000)
+        env.context.insert(winner)
+        env.context.insert(loser)
+        try env.context.save()
+
+        let peerContext = ModelContext(env.context.container)
+        let peerLoser = try #require(try peerContext.fetch(FetchDescriptor<Milestone>(
+            predicate: #Predicate { $0.id == loserId }
+        )).first)
+
+        let maintenance = Task { @MainActor in
+            await env.service.reassignDuplicates()
+        }
+        #expect(await env.gateStore.waitUntilAllocationStarts(),
+                "Allocation never parked; the counter-call sequence changed")
+        do {
+            peerLoser.permanentDisplayId = 30
+            try peerContext.save()
+        } catch {
+            await env.gateStore.releaseAllocation()
+            _ = await maintenance.value
+            throw error
+        }
+        await env.gateStore.releaseAllocation()
+
+        let result = await maintenance.value
+        let group = try #require(result.groups.first(where: { $0.type == .milestone }))
+        #expect(group.failure?.code == .staleId)
+        #expect(group.reassignments.isEmpty)
+        #expect(await env.gateStore.currentNextDisplayID() == 101,
+                "Allocation must have completed and its counter value been skipped")
+
+        let probe = ModelContext(env.context.container)
+        let storedLoser = try #require(try probe.fetch(FetchDescriptor<Milestone>(
+            predicate: #Predicate { $0.id == loserId }
+        )).first)
+        #expect(storedLoser.permanentDisplayId == 30, "Peer-assigned milestone ID must be preserved")
+    }
+
     private func makeEnv(
         taskCounterStart: Int = 1,
         milestoneCounterStart: Int = 1,
         clock: @escaping () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
     ) throws -> TestEnv {
-        let context = try TestModelContainer.newContext()
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let taskStore = InMemoryCounterStore(initialNextDisplayID: taskCounterStart)
         let milestoneStore = InMemoryCounterStore(initialNextDisplayID: milestoneCounterStart)
         let taskAllocator = DisplayIDAllocator(store: taskStore)

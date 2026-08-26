@@ -1,8 +1,13 @@
 import Foundation
 import SwiftData
 
+@MainActor
+protocol CommentFetching {
+    func fetchComments(for taskID: UUID) throws -> [Comment]
+}
+
 @MainActor @Observable
-final class CommentService {
+final class CommentService: CommentFetching {
 
     enum Error: Swift.Error, Equatable {
         case emptyContent
@@ -12,6 +17,19 @@ final class CommentService {
     }
 
     private let modelContext: ModelContext
+
+    /// Shared task-scoped comment query for views and service consumers.
+    /// Queries from the child side because the CloudKit-compatible task
+    /// relationship is optional; UUID makes equal timestamps deterministic.
+    static func descriptor(for taskID: UUID) -> FetchDescriptor<Comment> {
+        FetchDescriptor<Comment>(
+            predicate: #Predicate { $0.task?.id == taskID },
+            sortBy: [
+                SortDescriptor(\Comment.creationDate, order: .forward),
+                SortDescriptor(\Comment.id, order: .forward)
+            ]
+        )
+    }
 
     init(modelContext: ModelContext) {
         self.modelContext = modelContext
@@ -52,14 +70,11 @@ final class CommentService {
             isAgent: isAgent,
             task: resolvedTask
         )
-        modelContext.insert(comment)
         if let save {
-            do {
-                try save(modelContext)
-            } catch {
-                modelContext.delete(comment)
-                throw error
-            }
+            try modelContext.insertOrDelete(comment, save: save)
+        } else {
+            // Caller owns the save, so there is nothing to undo here yet.
+            modelContext.insert(comment)
         }
         return comment
     }
@@ -67,12 +82,7 @@ final class CommentService {
     /// Deletes a comment permanently.
     func deleteComment(_ comment: Comment) throws {
         modelContext.delete(comment)
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.safeRollback()
-            throw error
-        }
+        try modelContext.saveOrRollback()
     }
 
     /// Deletes multiple comments in a single save operation.
@@ -83,25 +93,13 @@ final class CommentService {
         for comment in comments {
             modelContext.delete(comment)
         }
-        do {
-            try modelContext.save()
-        } catch {
-            modelContext.safeRollback()
-            throw error
-        }
+        try modelContext.saveOrRollback()
     }
 
     /// Fetches comments for a task, querying from the Comment side.
     /// Sorted by creationDate ascending, UUID as tiebreaker.
     func fetchComments(for taskID: UUID) throws -> [Comment] {
-        let descriptor = FetchDescriptor<Comment>(
-            predicate: #Predicate { $0.task?.id == taskID },
-            sortBy: [
-                SortDescriptor(\.creationDate, order: .forward),
-                SortDescriptor(\.id, order: .forward)
-            ]
-        )
-        return try modelContext.fetch(descriptor)
+        try modelContext.fetch(Self.descriptor(for: taskID))
     }
 
     /// Returns comment count for a task using fetchCount for efficiency.

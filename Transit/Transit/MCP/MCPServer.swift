@@ -3,15 +3,32 @@ import Foundation
 import Hummingbird
 import NIOCore
 import NIOFoundationCompat
+import ServiceLifecycle
 
 @MainActor @Observable
 final class MCPServer {
 
-    private let toolHandler: MCPToolHandler
-    private var serverTask: Task<Void, Never>?
-    private var generation = 0
+    private enum DesiredState: Equatable {
+        case stopped
+        case invalidPort(Int)
+        case running(port: Int, runID: Int)
+    }
 
-    private(set) var isRunning = false
+    private struct ActiveServer {
+        let port: Int
+        let runID: Int
+        let serviceGroup: ServiceGroup
+        let task: Task<Void, Never>
+    }
+
+    private let toolHandler: MCPToolHandler
+    private var desiredState: DesiredState = .stopped
+    private var lifecycleTask: Task<Void, Never>?
+    private var activeServer: ActiveServer?
+    private var nextRunID = 0
+    private var serverGeneration = 0
+    var isRunning: Bool { activeServer != nil }
+    var activePort: Int? { activeServer?.port }
 
     /// A human-readable reason the server is not running, or `nil` when the
     /// server is running or was stopped intentionally. Set when the configured
@@ -23,122 +40,253 @@ final class MCPServer {
     init(toolHandler: MCPToolHandler) {
         self.toolHandler = toolHandler
     }
+}
 
-    func start(port: Int) {
-        guard !isRunning else { return }
+extension MCPServer {
+    /// Starts the server unless the same port is already active or requested.
+    /// Repeated requests join one reconciliation pass instead of launching
+    /// competing Hummingbird applications.
+    func start(port: Int) async {
+        await request(runningState(port: port, forceRestart: false))
+    }
 
-        // Reject out-of-range ports before attempting to bind. The OS treats
-        // these as errors asynchronously (or, for 0, silently picks a random
-        // port), neither of which is useful for a fixed local endpoint.
+    /// Replaces the current listener even when the port is unchanged. The old
+    /// service group shuts down gracefully before the replacement can bind.
+    func restart(port: Int) async {
+        await request(runningState(port: port, forceRestart: true))
+    }
+
+    /// Stops the server and returns only after Hummingbird has gracefully
+    /// released its listener. A newer request can supersede this one meanwhile.
+    func stop() async {
+        await request(.stopped)
+    }
+
+    private func runningState(port: Int, forceRestart: Bool) -> DesiredState {
         guard MCPSettings.isValidPort(port) else {
-            isRunning = false
-            startError = "Port \(port) is invalid. Use a value between "
-                + "\(MCPSettings.validPortRange.lowerBound) and "
-                + "\(MCPSettings.validPortRange.upperBound)."
-            return
+            return .invalidPort(port)
         }
 
-        generation += 1
-        let currentGeneration = generation
-        isRunning = true
+        if !forceRestart {
+            if case .running(let requestedPort, let runID) = desiredState,
+               requestedPort == port {
+                return .running(port: port, runID: runID)
+            }
+            if let activeServer, activeServer.port == port {
+                return .running(port: port, runID: activeServer.runID)
+            }
+        }
+
+        nextRunID += 1
+        return .running(port: port, runID: nextRunID)
+    }
+
+    private func request(_ state: DesiredState) async {
+        desiredState = state
+        if lifecycleTask == nil {
+            lifecycleTask = Task { @MainActor [weak self] in
+                await self?.reconcileLifecycle()
+            }
+        }
+        let currentLifecycleTask = lifecycleTask
+        await currentLifecycleTask?.value
+    }
+
+    /// Applies only the latest requested state. Requests arriving while old
+    /// listener teardown is suspended overwrite stale intermediate states and
+    /// are picked up by the next loop iteration.
+    private func reconcileLifecycle() async {
+        while true {
+            let target = desiredState
+            switch target {
+            case .stopped:
+                await tearDownCurrentServer()
+                if desiredState == target {
+                    startError = nil
+                }
+
+            case .invalidPort(let port):
+                await tearDownCurrentServer()
+                if desiredState == target {
+                    startError = "Port \(port) is invalid. Use a value between "
+                        + "\(MCPSettings.validPortRange.lowerBound) and "
+                        + "\(MCPSettings.validPortRange.upperBound)."
+                }
+
+            case .running(let port, let runID):
+                if activeServer?.port != port || activeServer?.runID != runID {
+                    await tearDownCurrentServer()
+                    if desiredState == target {
+                        launchServer(port: port, runID: runID)
+                    }
+                }
+            }
+
+            guard desiredState == target else { continue }
+            lifecycleTask = nil
+            return
+        }
+    }
+
+    private func tearDownCurrentServer() async {
+        guard let currentServer = activeServer else { return }
+
+        // Task cancellation only cancels ServiceGroup's child tasks; it does
+        // not invoke Hummingbird Server.shutdownGracefully(), so task completion
+        // is not a listener-release fence. Trigger the group's graceful path,
+        // then await its run task before permitting a replacement bind. The
+        // generation bump must precede the trigger: if the detached task has
+        // not reached `run()` yet, the group jumps to `.finished` and `run()`
+        // throws `alreadyFinished`, which the fenced callback must not report
+        // as a start failure for a server the caller just asked to stop.
+        serverGeneration += 1
+        activeServer = nil
+        await currentServer.serviceGroup.triggerGracefulShutdown()
+        await currentServer.task.value
+    }
+
+    private func launchServer(port: Int, runID: Int) {
+        serverGeneration += 1
+        let currentGeneration = serverGeneration
         startError = nil
 
         let handler = toolHandler
         let setNotRunning = { @MainActor [weak self] (failure: String?) in
-            guard let self, self.generation == currentGeneration else { return }
-            self.isRunning = false
+            guard let self, self.serverGeneration == currentGeneration else { return }
+            self.activeServer = nil
             if let failure {
                 self.startError = failure
             }
         }
-        serverTask = Task.detached {
-            let app = Application(
-                router: Self.makeRouter(handler: handler),
-                configuration: .init(
-                    address: .hostname("127.0.0.1", port: port)
-                )
+        let app = Application(
+            router: Self.makeRouter(handler: handler),
+            configuration: .init(
+                address: .hostname("127.0.0.1", port: port)
             )
-
-            // A bind failure surfaces here (e.g. the port is already in use).
-            // `CancellationError` is the expected path when `stop()` cancels the
-            // task and must not be reported as a failure.
+        )
+        // No unix signal traps (`runService()` would install SIGTERM/SIGINT by
+        // default): they change the process's signal disposition permanently,
+        // and teardown here is driven by `triggerGracefulShutdown()`.
+        let configuration = MCPServerLifecycleConfiguration.make(
+            services: [app],
+            logger: app.logger
+        )
+        let serviceGroup = ServiceGroup(configuration: configuration)
+        let task = Task.detached {
             var failure: String?
             do {
-                try await app.runService()
-            } catch is CancellationError {
-                failure = nil
+                try await serviceGroup.run()
             } catch {
                 failure = "Could not start server on port \(port): "
                     + error.localizedDescription
             }
             await setNotRunning(failure)
         }
+        activeServer = ActiveServer(
+            port: port,
+            runID: runID,
+            serviceGroup: serviceGroup,
+            task: task
+        )
     }
+}
 
-    /// Builds the Hummingbird router for the single `POST /mcp` endpoint.
-    /// `nonisolated` because under `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`
-    /// `MCPServer` is `@MainActor` by default, but this is called from the
-    /// detached (non-main-actor) task in `start(port:)`.
-    nonisolated private static func makeRouter(handler: MCPToolHandler) -> Router<BasicRequestContext> {
+extension MCPServer {
+
+    /// Builds the Hummingbird router for the MCP endpoint.
+    /// POST carries JSON-RPC; GET is explicitly 405 because no SSE stream is offered.
+    /// `nonisolated` keeps transport construction independent of MainActor;
+    /// route callbacks execute on Hummingbird/NIO and hop to MainActor when dispatching.
+    nonisolated static func makeRouter(handler: MCPToolHandler) -> Router<BasicRequestContext> {
         let router = Router()
+        router.get("mcp") { request, _ -> Response in
+            guard Self.isAllowedMCPRequest(request) else { return forbiddenResponse() }
+            return Response(status: .methodNotAllowed, headers: [.allow: "POST"])
+        }
         router.post("mcp") { request, _ -> Response in
+            // Validate origin before reading the body.
+            guard Self.isAllowedMCPRequest(request) else { return forbiddenResponse() }
+
             let body = try await request.body.collect(upTo: 1_048_576)
             let data = Data(buffer: body)
 
-            let rpcRequest: JSONRPCRequest
             switch decodeIncomingRequest(data) {
-            case .success(let req):
-                rpcRequest = req
+            case .success(let rpcRequest):
+                // A single notification has no JSON-RPC response body.
+                guard let rpcResponse = await handler.handle(rpcRequest) else {
+                    return Response(status: .accepted)
+                }
+                return jsonResponse(rpcResponse)
+
+            case .batch(let elements):
+                return await batchResponse(for: elements, handler: handler)
+
             case .failure(let errorResponse):
                 return jsonResponse(errorResponse)
             }
-
-            // Notifications (id member omitted) must not receive a
-            // JSON-RPC response body. Explicit "id": null is NOT a
-            // notification and is handled by the tool dispatcher.
-            guard let rpcResponse = await handler.handle(rpcRequest) else {
-                return Response(status: .accepted)
-            }
-            return jsonResponse(rpcResponse)
         }
         return router
     }
 
-    func stop() {
-        serverTask?.cancel()
-        serverTask = nil
-        isRunning = false
-        startError = nil
+    /// Dispatches one non-empty JSON-RPC batch and builds its HTTP response.
+    private static func batchResponse(
+        for elements: [BatchElement],
+        handler: MCPToolHandler
+    ) async -> Response {
+        var responses: [JSONRPCResponse] = []
+        responses.reserveCapacity(elements.count)
+
+        // Sequential dispatch is intentional. JSON-RPC permits any processing
+        // order, and preserving input order keeps side effects deterministic
+        // for Transit's shared model context.
+        for element in elements {
+            switch element {
+            case .invalid:
+                responses.append(invalidRequestResponse())
+            case .request(let rpcRequest):
+                // MCP 2025-03-26 lifecycle: initialize MUST NOT be in a batch.
+                // Notifications still never get a response.
+                if rpcRequest.method == "initialize" {
+                    if !rpcRequest.isNotification {
+                        responses.append(JSONRPCResponse.error(
+                            id: rpcRequest.id,
+                            code: JSONRPCErrorCode.invalidRequest,
+                            message: "Invalid Request: initialize must not be batched"
+                        ))
+                    }
+                } else if let rpcResponse = await handler.handle(rpcRequest) {
+                    responses.append(rpcResponse)
+                }
+            }
+        }
+
+        // JSON-RPC forbids an empty response array. Streamable HTTP requires
+        // 202 with no body when the input is notifications only.
+        guard !responses.isEmpty else {
+            return Response(status: .accepted)
+        }
+        return jsonResponse(responses)
     }
 
     // MARK: - Helpers
 
-    /// Result of attempting to decode an incoming request body as JSON-RPC.
-    nonisolated enum DecodeOutcome: Sendable {
-        case success(JSONRPCRequest)
-        case failure(JSONRPCResponse)
-    }
-
-    /// Decode an incoming request body as a JSON-RPC request, distinguishing
-    /// transport-level parse failures from protocol-level shape failures.
+    /// Decode an incoming request body as a single JSON-RPC request or a
+    /// non-empty JSON-RPC batch, distinguishing transport-level parse failures
+    /// from protocol-level shape failures.
     ///
-    /// Per JSON-RPC 2.0 §5.1:
-    /// - Returns `.failure` with code `-32700 "Parse error"` when the body is
-    ///   not well-formed JSON.
-    /// - Returns `.failure` with code `-32600 "Invalid Request"` when the body
-    ///   is valid JSON but is not a well-formed Request object (e.g. missing
-    ///   `method`, non-string `jsonrpc`, unsupported `id` type, or a non-object
-    ///   root).
-    /// - Returns `.success` with the decoded request otherwise.
-    ///
-    /// The error response always uses `id: null` because the id member of a
-    /// malformed request cannot be reliably extracted.
+    /// Per JSON-RPC 2.0 §5.1 and §6:
+    /// - Malformed JSON produces one `-32700 Parse error` response.
+    /// - An invalid single root or an empty batch produces one `-32600 Invalid
+    ///   Request` response object.
+    /// - A non-empty batch preserves every member. Valid request objects are
+    ///   dispatched, while each invalid member produces its own `-32600`
+    ///   response in the eventual response array.
     nonisolated static func decodeIncomingRequest(
         _ data: Data
     ) -> DecodeOutcome {
         // Stage 1: confirm the bytes are well-formed JSON. `.fragmentsAllowed`
-        // lets scalar roots through so they reach the shape check (and become
-        // Invalid Request rather than Parse error).
+        // lets scalar roots through so they become Invalid Request rather than
+        // Parse error.
         let parsed: Any
         do {
             parsed = try JSONSerialization.jsonObject(
@@ -152,41 +300,88 @@ final class MCPServer {
             ))
         }
 
-        // A present-but-non-string `jsonrpc` member is a structurally invalid
-        // request (-32600), not a parse error. `JSONRPCRequest`'s decoder is
-        // intentionally lenient — it coerces a non-string `jsonrpc` to "" so the
-        // handler's version check can reject it (T-1106) — so the shape failure
-        // is detected here to honor this method's documented contract (T-1128).
-        if let object = parsed as? [String: Any],
-           object["jsonrpc"] != nil,
-           !(object["jsonrpc"] is String) {
-            return .failure(JSONRPCResponse.error(
-                id: nil,
-                code: JSONRPCErrorCode.invalidRequest,
-                message: "Invalid Request"
-            ))
+        if let batch = parsed as? [Any] {
+            guard !batch.isEmpty else {
+                return .failure(invalidRequestResponse())
+            }
+            return .batch(batch.map { element in
+                guard let object = element as? [String: Any],
+                      let request = decodeRequestObject(object) else {
+                    return .invalid
+                }
+                return .request(request)
+            })
         }
 
-        // Stage 2: structural decode into JSONRPCRequest. Any failure here is
-        // valid JSON with the wrong shape — Invalid Request.
-        do {
-            let rpcRequest = try JSONDecoder().decode(JSONRPCRequest.self, from: data)
-            return .success(rpcRequest)
-        } catch {
-            return .failure(JSONRPCResponse.error(
-                id: nil,
-                code: JSONRPCErrorCode.invalidRequest,
-                message: "Invalid Request"
-            ))
+        guard let object = parsed as? [String: Any],
+              isValidRequestObjectShape(object),
+              let request = try? JSONDecoder().decode(JSONRPCRequest.self, from: data) else {
+            return .failure(invalidRequestResponse())
         }
+        return .success(request)
+    }
+
+    /// Structural checks that `JSONRPCRequest` intentionally leaves lenient.
+    /// A missing `jsonrpc` member decodes to `""` so the handler can preserve
+    /// T-1106's detailed version error, but a present non-string member is not
+    /// a valid Request object. Likewise, present `params` must be the structured
+    /// object or array required by JSON-RPC 2.0 §4.2.
+    nonisolated private static func isValidRequestObjectShape(
+        _ object: [String: Any]
+    ) -> Bool {
+        guard object["jsonrpc"] == nil || object["jsonrpc"] is String else {
+            return false
+        }
+        guard let params = object["params"] else {
+            return true
+        }
+        return params is [String: Any] || params is [Any]
+    }
+
+    nonisolated private static func decodeRequestObject(
+        _ object: [String: Any]
+    ) -> JSONRPCRequest? {
+        guard isValidRequestObjectShape(object),
+              let data = try? JSONSerialization.data(withJSONObject: object) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(JSONRPCRequest.self, from: data)
+    }
+
+    nonisolated private static func invalidRequestResponse() -> JSONRPCResponse {
+        JSONRPCResponse.error(
+            id: nil,
+            code: JSONRPCErrorCode.invalidRequest,
+            message: "Invalid Request"
+        )
+    }
+
+    /// Validates Origin and Host/authority before body access or dispatch.
+    /// This MCP DNS-rebinding defence must remain first in every MCP route.
+    nonisolated private static func isAllowedMCPRequest(_ request: Request) -> Bool {
+        let origin = request.head.headerFields[.origin]
+        return MCPOriginValidator.rejectionReason(
+            origin: origin,
+            authority: request.head.authority
+        ) == nil
+    }
+
+    /// Transport-level rejection, not JSON-RPC: fixed plain text avoids
+    /// revealing whether Origin or Host validation failed to a prober.
+    nonisolated private static func forbiddenResponse() -> Response {
+        Response(
+            status: .forbidden,
+            headers: [.contentType: "text/plain"],
+            body: .init(byteBuffer: ByteBuffer(string: "Forbidden"))
+        )
     }
 
     nonisolated private static func jsonResponse(
-        _ response: JSONRPCResponse
+        _ payload: some Encodable & Sendable
     ) -> Response {
         let data: Data
         do {
-            data = try JSONEncoder().encode(response)
+            data = try JSONEncoder().encode(payload)
         } catch {
             let fallback = """
             {"jsonrpc":"2.0","id":null,\

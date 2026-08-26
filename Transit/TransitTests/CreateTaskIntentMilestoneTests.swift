@@ -16,14 +16,21 @@ struct CreateTaskIntentMilestoneTests {
         let context: ModelContext
     }
 
-    private func makeServices() throws -> Services {
-        let context = try TestModelContainer.newContext()
+    private func makeServices(
+        createSave: @escaping (ModelContext) throws -> Void = { try $0.save() }
+    ) throws -> Services {
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let taskStore = InMemoryCounterStore()
         let taskAllocator = DisplayIDAllocator(store: taskStore)
         let milestoneStore = InMemoryCounterStore()
         let milestoneAllocator = DisplayIDAllocator(store: milestoneStore)
         return Services(
-            task: TaskService(modelContext: context, displayIDAllocator: taskAllocator),
+            task: TaskService(
+                modelContext: context,
+                displayIDAllocator: taskAllocator,
+                createSave: createSave
+            ),
             milestone: MilestoneService(modelContext: context, displayIDAllocator: milestoneAllocator),
             project: ProjectService(modelContext: context),
             context: context
@@ -95,6 +102,64 @@ struct CreateTaskIntentMilestoneTests {
         #expect(parsed["taskId"] is String)
         let milestoneInfo = parsed["milestone"] as? [String: Any]
         #expect(milestoneInfo?["name"] as? String == "v1.0")
+    }
+
+    @Test(arguments: [MilestoneStatus.done, .abandoned])
+    func createTaskWithTerminalMilestoneReturnsInvalidInputWithoutCreatingTask(
+        terminalStatus: MilestoneStatus
+    ) async throws {
+        let svc = try makeServices()
+        let project = makeProject(in: svc.context)
+        let milestone = makeMilestone(in: svc.context, name: "v1.0", project: project, displayId: 1)
+        try svc.milestone.updateStatus(milestone, to: terminalStatus)
+
+        let input = """
+        {"name":"Task","type":"feature","project":"\(project.name)","milestoneDisplayId":1}
+        """
+        let result = await CreateTaskIntent.execute(
+            input: input,
+            taskService: svc.task,
+            projectService: svc.project,
+            milestoneService: svc.milestone
+        )
+
+        let parsed = try parseJSON(result)
+        #expect(parsed["error"] as? String == "INVALID_INPUT")
+        #expect(parsed["hint"] as? String == "The selected milestone is no longer open")
+        #expect(try svc.context.fetch(FetchDescriptor<TransitTask>()).isEmpty)
+    }
+
+    @Test func createTaskWithMilestoneSaveFailureIsAtomic() async throws {
+        var expectedMilestoneID: UUID?
+        let svc = try makeServices { context in
+            let pendingTasks = try context.fetch(FetchDescriptor<TransitTask>())
+            #expect(pendingTasks.count == 1)
+            #expect(pendingTasks.first?.milestone?.id == expectedMilestoneID)
+            throw SaveFailure.simulated
+        }
+        let project = makeProject(in: svc.context)
+        let milestone = makeMilestone(in: svc.context, name: "v1.0", project: project, displayId: 1)
+        expectedMilestoneID = milestone.id
+
+        let input = """
+        {"name":"Atomic Task","type":"bug","project":"\(project.name)","milestoneDisplayId":1}
+        """
+        let result = await CreateTaskIntent.execute(
+            input: input,
+            taskService: svc.task,
+            projectService: svc.project,
+            milestoneService: svc.milestone
+        )
+
+        let parsed = try parseJSON(result)
+        // A storage failure is retryable, so it must not be reported as a bad request.
+        #expect(parsed["error"] as? String == "INTERNAL_ERROR")
+        #expect(try svc.context.fetch(FetchDescriptor<TransitTask>()).isEmpty)
+        try svc.context.save()
+        #expect(
+            try svc.context.fetch(FetchDescriptor<TransitTask>()).isEmpty,
+            "A later save must not resurrect a failed aggregate create [T-1768]"
+        )
     }
 
     @Test func createTaskWithUnknownMilestoneReturnsMilestoneNotFound() async throws {
@@ -180,36 +245,6 @@ struct CreateTaskIntentMilestoneTests {
         let descriptor = FetchDescriptor<TransitTask>()
         let tasks = try svc.context.fetch(descriptor)
         #expect(tasks.isEmpty, "Task should not be created when milestone belongs to a different project")
-    }
-
-    // Regression test for T-558: verify that task cleanup via context.delete + save
-    // removes a persisted task. This validates the cleanup mechanism used in
-    // CreateTaskIntent.execute when setMilestone fails after task creation.
-    @Test func taskCleanupDeletesPersistedTask() async throws {
-        let svc = try makeServices()
-        let project = makeProject(in: svc.context)
-
-        // Create a task (simulating what execute does before setMilestone)
-        let task = try await svc.task.createTask(
-            name: "T-558 Orphan Test",
-            description: nil,
-            type: .bug,
-            project: project
-        )
-
-        // Verify the task exists
-        let beforeDescriptor = FetchDescriptor<TransitTask>()
-        let beforeTasks = try svc.context.fetch(beforeDescriptor)
-        #expect(beforeTasks.count == 1)
-
-        // Simulate the cleanup path from the T-558 fix:
-        // taskService.deleteTask(task)
-        try svc.task.deleteTask(task)
-
-        // Verify the task was removed
-        let afterDescriptor = FetchDescriptor<TransitTask>()
-        let afterTasks = try svc.context.fetch(afterDescriptor)
-        #expect(afterTasks.isEmpty, "Task should be deleted after cleanup [T-558]")
     }
 
     @Test func createTaskWithoutMilestoneServiceSkipsMilestone() async throws {

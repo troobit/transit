@@ -89,16 +89,23 @@ For report generation, use `fetchTerminalTasks()` / `fetchTerminalMilestones()` 
 
 ## SwiftData Test Container
 
-Creating multiple `ModelContainer` instances for the same schema in one process causes `loadIssueModelContainer` errors. The app's CloudKit entitlements trigger auto-discovery of `@Model` types at test host launch, conflicting with test containers.
+A `ModelContext` does not safely keep its `ModelContainer`/store alive for later model access. Never create a container in a helper and return only its context or models; ARC can release the backing store and cause nondeterministic SwiftData `SIGTRAP`/`EXC_BREAKPOINT` crashes.
 
-**Solution**: Use a shared `TestModelContainer` singleton that creates one container with:
-1. An explicit `Schema([Project.self, TransitTask.self])`
-2. A named `ModelConfiguration` with `cloudKitDatabase: .none`
+**Solution**: Construct the container-owning `TestModelContainer` fixture at the test boundary:
+
+```swift
+let testContainer = try TestModelContainer()
+let context = testContainer.context
+```
+
+The fixture creates a fresh container with:
+1. An explicit `Schema` containing all five models
+2. A uniquely named `ModelConfiguration` with `cloudKitDatabase: .none`
 3. `isStoredInMemoryOnly: true`
 
-All three are required. Without `cloudKitDatabase: .none`, it conflicts with the CloudKit-enabled default store. Without the explicit `Schema`, the `cloudKitDatabase: .none` parameter crashes.
+All three are required. Without `cloudKitDatabase: .none`, it conflicts with the CloudKit-enabled default store. Without the explicit `Schema`, the `cloudKitDatabase: .none` parameter crashes. The fixture retains both container and context, and test support centrally retains created containers so accidentally extracting a temporary fixture's context cannot orphan its store.
 
-Each test gets a fresh `ModelContext` via `TestModelContainer.newContext()` for isolation.
+Tests that intentionally need multiple contexts on one store construct `TestModelContainer` and derive each context from its `container` property. Tests needing a custom schema or configuration use `TestModelContainer(schema:configurations:)`; every initializer participates in central retention. Direct `ModelContainer` construction and raw container/context factories in test sources are rejected by the ownership guard run from `make lint`.
 
 Test files that use SwiftData need `@Suite(.serialized)` to avoid concurrent access issues.
 
@@ -110,11 +117,65 @@ Test files that use SwiftData need `@Suite(.serialized)` to avoid concurrent acc
 
 **In production**: The production `safeRollback()` extension (in `ModelContext+SafeRollback.swift`) calls `refaultAllEntities()` which fetches all five entity types: Project, TransitTask, Comment, Milestone, and SyncHeartbeat. If a new `@Model` entity is added, it must be added to `refaultAllEntities()` as well. T-777 fixed a gap where SyncHeartbeat was missing from this list.
 
+## Save-Failure Recovery: Three Strategies, Two Helpers
+
+`Extensions/ModelContext+Save.swift` holds the two helpers every persistence path
+should go through. They are not interchangeable — picking the wrong one
+reintroduces a fixed bug.
+
+| Path | Helper | Recovery on failure |
+|------|--------|---------------------|
+| Update / delete of an already-persisted model | `saveOrRollback(save:_:)` | `safeRollback()` — reverts the whole context |
+| Create (insert of a brand-new model) | `insertOrDelete(_:save:)` | `delete(model)` — removes only the insert |
+| Background display-ID promotion | *neither* | Reset only the field that was assigned |
+
+Why creates cannot use rollback: `rollback()` does not reliably re-fault a
+freshly inserted `@Model` (T-452), so the object stays registered in the shared
+context and gets committed by the next unrelated `save()` (T-486, and the same
+gap later found in `CommentService.addComment`).
+
+Why promotion uses neither: promotion runs opportunistically on the shared
+`mainContext`, so a context-wide rollback would discard the user's unrelated
+unsaved edits (T-449). `DisplayIDAllocator.promoteProvisionalTasks` and
+`MilestoneService.promoteProvisionalMilestones` therefore just set
+`permanentDisplayId` back to `nil`.
+
+`saveOrRollback` also rolls back when the *mutation closure* throws, not only
+when `save()` throws — `TaskService.updateStatus` and `TaskEditView.save` rely on
+that to undo a partially applied multi-step edit. `save: false` applies the
+mutation without persisting (the caller owns the save) but still rolls back a
+throwing mutation.
+
+`TaskService.rollback()` remains a bare `safeRollback()` passthrough: MCP's
+`update_task` needs to abandon an in-memory transaction between two service calls
+without any save attempt (T-650).
+
 ## Display ID Promotion Single-Flight Guard
 
 `DisplayIDAllocator.promoteProvisionalTasks(in:)` and `MilestoneService.promoteProvisionalMilestones()` are guarded by `isPromotingTasks` and `isPromotingMilestones` flags respectively. These prevent concurrent promotion runs from overlapping when triggered simultaneously by `ScenePhaseModifier.task`, `ScenePhaseModifier.onChange(.active)`, and `ConnectivityMonitor.onRestore`. The guard uses `defer` to reset on both success and failure. See T-597.
 
 `ConnectivityMonitor.onRestore` is typed as `@MainActor @Sendable` (not just `@Sendable`) because the closure captures MainActor-isolated state (ModelContext) and Swift 6.3 enforces sendability checks on captured values.
+
+## Cross-Device Display ID Promotion Guarantee
+
+After `allocateNextID` returns, task and milestone promotion re-read the record's
+committed `permanentDisplayId` through a transient `ModelContext` immediately
+before mutating the registered model (T-2020). If the record is missing, the
+probe fails, or a peer ID has merged into the local store, promotion fails
+closed: it does not mutate or save that record. The already-allocated counter
+value is deliberately skipped because reusing it could create a duplicate.
+
+This closes the peer-merge-during-allocation window, but it is **not an atomic
+cross-device compare-and-set**. SwiftData exposes no conditional update for one
+model field, no public per-object refresh API, and no transaction spanning its
+CloudKit-managed record plus the directly managed counter record. Two devices
+can still both complete their final local nil probes before either assignment
+has merged, then save different IDs; CloudKit conflict resolution may select one
+later. A full ownership design would require a deployed direct-CloudKit
+reservation keyed by model type + UUID, atomically created with the counter
+advance so every promoter receives the same ID. That reservation still cannot
+be atomically committed with SwiftData's model write, so it must be durable and
+idempotent across retries.
 
 ## Test File Imports
 

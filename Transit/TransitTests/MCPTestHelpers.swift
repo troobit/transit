@@ -18,16 +18,35 @@ struct MCPTestEnv {
 @MainActor
 enum MCPTestHelpers {
 
-    static func makeEnv() throws -> MCPTestEnv {
-        let context = try TestModelContainer.newContext()
+    static func makeEnv(
+        taskCreateSave: @escaping (ModelContext) throws -> Void = { try $0.save() },
+        taskStatusSave: @escaping (ModelContext) throws -> Void = { try $0.save() },
+        projectFetcher: (any ModelFetching)? = nil,
+        taskFetcher: (any TaskFetching)? = nil,
+        commentFetcher: (any CommentFetching)? = nil,
+        milestoneFetcher: (any MilestoneFetching)? = nil,
+        milestoneDisplayIDFinder: (any MilestoneDisplayIDFinding)? = nil,
+        milestoneServiceFetcher: (any ModelFetching)? = nil
+    ) throws -> MCPTestEnv {
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let taskStore = InMemoryCounterStore()
         let taskAllocator = DisplayIDAllocator(store: taskStore)
-        let taskService = TaskService(modelContext: context, displayIDAllocator: taskAllocator)
-        let projectService = ProjectService(modelContext: context)
+        let taskService = TaskService(
+            modelContext: context,
+            displayIDAllocator: taskAllocator,
+            createSave: taskCreateSave,
+            statusSave: taskStatusSave
+        )
+        let projectService = ProjectService(modelContext: context, fetcher: projectFetcher)
         let commentService = CommentService(modelContext: context)
         let milestoneStore = InMemoryCounterStore()
         let milestoneAllocator = DisplayIDAllocator(store: milestoneStore)
-        let milestoneService = MilestoneService(modelContext: context, displayIDAllocator: milestoneAllocator)
+        let milestoneService = MilestoneService(
+            modelContext: context,
+            displayIDAllocator: milestoneAllocator,
+            fetcher: milestoneServiceFetcher
+        )
         let maintenanceService = DisplayIDMaintenanceService(
             modelContext: context,
             taskAllocator: taskAllocator,
@@ -40,7 +59,10 @@ enum MCPTestHelpers {
         let handler = MCPToolHandler(
             taskService: taskService, projectService: projectService,
             commentService: commentService, milestoneService: milestoneService,
-            maintenanceService: maintenanceService, settings: mcpSettings
+            maintenanceService: maintenanceService, settings: mcpSettings,
+            taskFetcher: taskFetcher, commentFetcher: commentFetcher,
+            milestoneFetcher: milestoneFetcher,
+            milestoneDisplayIDFinder: milestoneDisplayIDFinder
         )
         return MCPTestEnv(
             handler: handler,

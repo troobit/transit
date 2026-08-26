@@ -84,9 +84,9 @@ Idea | Planning | Spec | In Progress | Done/Abandoned
 
 ### Platform Layout
 
-- **iPhone portrait**: segmented control, one column at a time (default: In Progress / "Active")
-- **iPhone landscape**: three columns visible, swipeable
-- **iPad/Mac**: all five columns visible
+- **iPhone portrait**: width-adaptive Kanban (two or more columns when they fit); segmented single-column fallback below 400 points (default: In Progress / "Active")
+- **iPhone landscape**: up to three columns visible, swipeable
+- **iPad/Mac**: width-adaptive Kanban, up to all five columns
 
 ### Service Layer
 
@@ -96,12 +96,13 @@ All business logic lives in `Services/`, not in views:
 - **DisplayIDAllocator** — CloudKit counter with optimistic locking, provisional ID fallback when offline. Separate instances for tasks and milestones (different counter records).
 - **TaskService** (`@MainActor @Observable`) — task CRUD, status changes, abandon/restore. Typed `Error` enum.
 - **ProjectService** (`@MainActor @Observable`) — project CRUD, case-insensitive name lookup with ambiguity detection
-- **MilestoneService** (`@MainActor @Observable`) — milestone CRUD, status changes, task assignment validation (project match), name uniqueness within project
+- **MilestoneService** (`@MainActor @Observable`) — milestone CRUD, status changes, task assignment validation (project match), fail-closed name lookup, and deterministic post-sync duplicate-name reconciliation
 - **CommentService** (`@MainActor @Observable`) — comment CRUD on tasks, resolves task references across contexts
 - **SyncManager** — CloudKit sync preference via UserDefaults; toggle takes effect on next launch
 - **ContainerFactory** — creates ModelContainer with graceful fallback to in-memory on error
 - **ConnectivityMonitor** — NWPathMonitor wrapper, triggers display ID promotion for both tasks and milestones on connectivity restore
 - **QuickActionService** — home screen quick action handling
+- **EditMerge** (`EditMerge.swift`, plus `TaskEditMerge`/`ProjectEditMerge`/`MilestoneEditMerge`) — three-way merge (load-time baseline vs. form vs. live model) used by the task, project, and milestone editors so a save writes only the fields the user changed and same-field conflicts are surfaced instead of silently resolved. The merge retains the original, edited, and live snapshots so conflict consent is scoped to the exact values the alert showed and is re-validated when the button is pressed. Each editor supplies a field enum, a snapshot (including per-field `replacing(_:withValueFrom:)`), an applier, and load-once draft state (a value-type form where appropriate).
 
 ### Navigation
 
@@ -124,7 +125,7 @@ Intents exposed as Shortcuts, each accepting/returning structured JSON via `@Par
 - **AddCommentIntent** — add comment to a task
 - **GenerateReportIntent** — generate markdown report of completed/abandoned tasks
 
-Error responses are JSON-encoded in the return string (not thrown) so CLI callers get parseable output. Error codes: `TASK_NOT_FOUND`, `PROJECT_NOT_FOUND`, `AMBIGUOUS_PROJECT`, `INVALID_STATUS`, `INVALID_TYPE`, `INVALID_PRIORITY`, `INVALID_INPUT`, `MILESTONE_NOT_FOUND`, `DUPLICATE_MILESTONE_NAME`, `MILESTONE_PROJECT_MISMATCH`, `INTERNAL_ERROR`.
+Error responses are JSON-encoded in the return string (not thrown) so CLI callers get parseable output. Error codes: `TASK_NOT_FOUND`, `PROJECT_NOT_FOUND`, `AMBIGUOUS_PROJECT`, `INVALID_STATUS`, `INVALID_TYPE`, `INVALID_PRIORITY`, `INVALID_INPUT`, `MILESTONE_NOT_FOUND`, `DUPLICATE_MILESTONE_NAME`, `AMBIGUOUS_MILESTONE`, `MILESTONE_PROJECT_MISMATCH`, `INTERNAL_ERROR`.
 
 **Visual intents** (in `Intents/Visual/`) use native App Intent entities and queries for Shortcuts UI integration: `AddTaskIntent`, `FindTasksIntent`.
 
@@ -182,6 +183,7 @@ Services follow a consistent pattern: mutate in memory, then `save()`, rolling b
 - Color extensions using `UIColor`/`NSColor` become `@MainActor` isolated. Use `Color.resolve(in: EnvironmentValues())` instead.
 - `@Model` inits should take raw stored types (`colorHex: String`), not SwiftUI types (`Color`).
 - Test files must explicitly `import Foundation` and use `@MainActor` annotation.
+- A type conforming to an app-defined protocol that inherits a stdlib protocol (`CaseIterable`, `Hashable`, `Equatable`) must be declared `nonisolated` — otherwise the conformance is main-actor-isolated and the compiler rejects it ("crosses into main actor-isolated code"). Marking the *protocol* `@MainActor` does not help. This is why `TaskEditSnapshot` and friends are `nonisolated`; any helper they call (e.g. `String.trimmedForFormInput()`) must be `nonisolated` too.
 
 ### Liquid Glass
 
@@ -193,8 +195,9 @@ Services follow a consistent pattern: mutate in memory, then `save()`, rolling b
 ## Test Infrastructure
 
 - **Swift Testing** framework (not XCTest) for unit tests
-- **TestModelContainer** singleton (`TransitTests/TestModelContainer.swift`) — shared in-memory container with `cloudKitDatabase: .none` and explicit `Schema` including all five models. All three properties (schema, in-memory, no CloudKit) are required to avoid conflicts.
-- Each test gets a fresh `ModelContext` via `TestModelContainer.newContext()`
+- **TestModelContainer** fixture (`TransitTests/TestModelContainer.swift`) — creates an isolated in-memory container with `cloudKitDatabase: .none` and an explicit `Schema` including all five models. All three properties (schema, in-memory, no CloudKit) are required to avoid conflicts.
+- Each test constructs `let testContainer = try TestModelContainer()` and derives `testContainer.context`; helpers that create SwiftData storage should return or store the owning fixture rather than only a context/service
+- Custom-schema and multi-context tests use `TestModelContainer(schema:configurations:)`; direct `ModelContainer` construction and raw container/context factories in test sources are rejected by the ownership guard run from `make lint`
 - SwiftData test suites must use `@Suite(.serialized)` to prevent concurrent access issues
 - UI tests use `TRANSIT_UI_TEST_SCENARIO` environment variable (`empty` or `board`) for deterministic seeded data
 - MCP tool handler tests use `MCPTestHelpers.swift` for common setup patterns

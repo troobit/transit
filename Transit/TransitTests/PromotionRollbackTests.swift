@@ -14,7 +14,8 @@ import Testing
 struct PromotionRollbackTests {
 
     @Test func promoteProvisionalTasksFailedSavePreservesUnrelatedUnsavedEdits() async throws {
-        let context = try TestModelContainer.newContext()
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let store = InMemoryCounterStore(initialNextDisplayID: 100)
         let allocator = DisplayIDAllocator(store: store, retryLimit: 1)
 
@@ -42,7 +43,8 @@ struct PromotionRollbackTests {
     }
 
     @Test func promoteProvisionalMilestonesFailedSavePreservesUnrelatedUnsavedEdits() async throws {
-        let context = try TestModelContainer.newContext()
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let store = InMemoryCounterStore(initialNextDisplayID: 50)
         let allocator = DisplayIDAllocator(store: store, retryLimit: 1)
         let milestoneService = MilestoneService(modelContext: context, displayIDAllocator: allocator)
@@ -66,7 +68,8 @@ struct PromotionRollbackTests {
     }
 
     @Test func promoteProvisionalTasksStopsOnAllocatorFailure() async throws {
-        let context = try TestModelContainer.newContext()
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let store = InMemoryCounterStore(initialNextDisplayID: 100)
         await store.enqueueSaveOutcomes([
             .success,
@@ -96,7 +99,8 @@ struct PromotionRollbackTests {
     }
 
     @Test func promoteProvisionalMilestonesStopsOnAllocatorFailure() async throws {
-        let context = try TestModelContainer.newContext()
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let store = InMemoryCounterStore(initialNextDisplayID: 50)
         await store.enqueueSaveOutcomes([
             .success,
@@ -122,5 +126,46 @@ struct PromotionRollbackTests {
         #expect(milestone1.permanentDisplayId == 50)
         #expect(milestone2.permanentDisplayId == nil)
         #expect(milestone2.displayID == .provisional)
+    }
+
+    @Test func failedTaskPromotionPreservesDifferentInMemoryID() async throws {
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
+        let allocator = DisplayIDAllocator(store: InMemoryCounterStore(initialNextDisplayID: 100))
+        let project = Project(name: "P", description: "", gitRepo: nil, colorHex: "#000000")
+        context.insert(project)
+        let task = TransitTask(
+            name: "Peer wins", type: .feature, project: project, displayID: .provisional
+        )
+        context.insert(task)
+        try context.save()
+
+        await allocator.promoteProvisionalTasks(in: context, save: { _ in
+            task.permanentDisplayId = 900
+            throw SaveFailure.simulated
+        })
+
+        #expect(task.permanentDisplayId == 900,
+                "Recovery must not clear an ID different from the one this pass assigned")
+    }
+
+    @Test func failedMilestonePromotionPreservesDifferentInMemoryID() async throws {
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
+        let allocator = DisplayIDAllocator(store: InMemoryCounterStore(initialNextDisplayID: 100))
+        let service = MilestoneService(modelContext: context, displayIDAllocator: allocator)
+        let project = Project(name: "P", description: "", gitRepo: nil, colorHex: "#000000")
+        context.insert(project)
+        let milestone = Milestone(name: "Peer wins", project: project, displayID: .provisional)
+        context.insert(milestone)
+        try context.save()
+
+        await service.promoteProvisionalMilestones(save: { _ in
+            milestone.permanentDisplayId = 901
+            throw SaveFailure.simulated
+        })
+
+        #expect(milestone.permanentDisplayId == 901,
+                "Milestone recovery must preserve a different merged ID")
     }
 }

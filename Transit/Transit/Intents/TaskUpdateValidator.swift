@@ -286,10 +286,12 @@ enum TaskUpdateValidator {
             return .failure(.duplicateMilestoneDisplayID(
                 message: "Duplicate milestone identifier detected for displayId \(displayId)"
             ))
-        } catch {
+        } catch MilestoneService.Error.milestoneNotFound {
             return .failure(.milestoneNotFound(
                 message: "No milestone with displayId \(displayId)"
             ))
+        } catch {
+            return .failure(.internalError("Failed to look up milestone: \(error)"))
         }
     }
 
@@ -304,12 +306,20 @@ enum TaskUpdateValidator {
         guard let project = task.project else {
             return .failure(.projectRequiredForMilestone)
         }
-        guard let milestone = milestoneService.findByName(name, in: project) else {
-            return .failure(.milestoneNotFound(
-                message: "No milestone named '\(name)' in project '\(project.name)'"
+        do {
+            guard let milestone = try milestoneService.findByName(name, in: project) else {
+                return .failure(.milestoneNotFound(
+                    message: "No milestone named '\(name)' in project '\(project.name)'"
+                ))
+            }
+            return projectMatched(milestone: milestone, task: task)
+        } catch MilestoneService.Error.ambiguousName {
+            return .failure(.ambiguousMilestoneName(
+                message: "Multiple milestones named '\(name)' exist in project '\(project.name)'"
             ))
+        } catch {
+            return .failure(.internalError("Failed to look up milestone: \(error)"))
         }
-        return projectMatched(milestone: milestone, task: task)
     }
 
     /// Validates that a resolved milestone's project matches the task's project.
@@ -364,7 +374,12 @@ enum FieldChange<T> {
     case set(T)
     case clear
 
-    var isChange: Bool {
+    // `nonisolated` so the property is callable from any isolation domain —
+    // notably the synchronous `||` autoclosures in `hasChanges` computed
+    // properties on `ValidatedMilestoneUpdate` / `ValidatedUpdate`, which are
+    // not main-actor-isolated under SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor.
+    // The check only reads the enum payload, so it carries no actor state.
+    nonisolated var isChange: Bool {
         if case .noChange = self { false } else { true }
     }
 }
@@ -390,7 +405,9 @@ enum MilestoneAction {
 enum TaskUpdateValidationError: Error {
     case invalidInput(String)
     case invalidPriority(String)
+    case internalError(String)
     case milestoneNotFound(message: String)
+    case ambiguousMilestoneName(message: String)
     case duplicateMilestoneDisplayID(message: String)
     case milestoneProjectMismatch
     case projectRequiredForMilestone
@@ -402,7 +419,9 @@ enum TaskUpdateValidationError: Error {
         switch self {
         case .invalidInput(let message),
              .invalidPriority(let message),
+             .internalError(let message),
              .milestoneNotFound(let message),
+             .ambiguousMilestoneName(let message),
              .duplicateMilestoneDisplayID(let message):
             return message
         case .milestoneProjectMismatch:
@@ -421,8 +440,12 @@ enum TaskUpdateValidationError: Error {
             return .invalidInput(hint: hint)
         case .invalidPriority(let hint):
             return .invalidPriority(hint: hint)
+        case .internalError(let hint):
+            return .internalError(hint: hint)
         case .milestoneNotFound(let message):
             return .milestoneNotFound(hint: message)
+        case .ambiguousMilestoneName(let message):
+            return .ambiguousMilestone(hint: message)
         case .duplicateMilestoneDisplayID(let message):
             return .internalError(hint: message)
         case .milestoneProjectMismatch:

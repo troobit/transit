@@ -12,7 +12,8 @@ struct AddTaskIntentIntegrationTests {
     }
 
     private func makeServices() throws -> Services {
-        let context = try TestModelContainer.newContext()
+        let testContainer = try TestModelContainer()
+        let context = testContainer.context
         let store = InMemoryCounterStore()
         let allocator = DisplayIDAllocator(store: store)
         return Services(
@@ -63,7 +64,7 @@ struct AddTaskIntentIntegrationTests {
             services: AddTaskIntent.Services(taskService: svc.task, projectService: svc.project)
         )
 
-        let entities = TaskEntityQuery.entities(for: [result.taskId.uuidString], taskService: svc.task)
+        let entities = try TaskEntityQuery.entities(for: [result.taskId.uuidString], taskService: svc.task)
         #expect(entities.count == 1)
         #expect(entities[0].name == "Queryable Task")
         #expect(entities[0].status == "idea")

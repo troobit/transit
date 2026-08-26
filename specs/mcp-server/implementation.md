@@ -44,7 +44,7 @@ All MCP code is behind `#if os(macOS)` guards. iOS builds are unaffected.
 
 The architecture has three layers:
 
-1. **Transport layer** (`MCPServer`): Hummingbird HTTP server with a single `POST /mcp` route. Runs in a `Task.detached` to keep `Application.run()` off the MainActor. Parses raw HTTP into `JSONRPCRequest`, dispatches to the handler, serialises the response back to HTTP.
+1. **Transport layer** (`MCPServer`): Hummingbird HTTP server with JSON-RPC over `POST /mcp`; `GET /mcp` is explicitly handled with HTTP 405 and `Allow: POST` because Transit does not offer an SSE listening stream. Runs in a `Task.detached` to keep `Application.run()` off the MainActor. Parses raw HTTP into `JSONRPCRequest`, dispatches to the handler, serialises the response back to HTTP.
 
 2. **Protocol layer** (`MCPToolHandler`): `@MainActor` class that owns references to `TaskService` and `ProjectService`. Dispatches JSON-RPC methods (`initialize`, `tools/list`, `tools/call`, `ping`) and translates tool arguments into service calls. Reuses `IntentHelpers` for JSON encoding and project lookup error mapping — same code path as the App Intents layer.
 
@@ -90,7 +90,7 @@ The settings are per-machine (UserDefaults, not CloudKit-synced), which is corre
 
 1. **`isRunning` state mismatch**: If Hummingbird fails to bind (e.g., port already in use), `isRunning` stays `true` because the error is swallowed in the catch block. The UI would show "Running" when the server isn't actually running.
 
-2. **Port change while running**: The settings UI allows changing the port while the server is running, but the change has no effect until the user toggles off and on. There's no automatic restart or UI indication of this.
+2. **Port change while running (resolved in T-1821)**: Settings observes each committed port value, including focus-loss commits, through a debounced coordinator that delegates to `MCPServer`'s existing desired-state lifecycle. Pending work is cancelled when MCP is disabled and flushed when Settings disappears. The setup command uses the active listener port rather than an un-applied persisted value.
 
 3. **Unused `[weak self]` capture**: The `Task.detached` closure in `MCPServer.start()` captures `[weak self]` but never references `self` inside the closure. This is harmless but unnecessary.
 
