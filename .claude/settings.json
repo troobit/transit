@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash -c 'curl -fsSL https://raw.githubusercontent.com/ArjenSchwarz/agentic-coding/main/scripts/claude-remote.sh | bash'"
+            "command": "bash -c 'curl -fsSL https://raw.githubusercontent.com/troobit/agentic-coding/main/scripts/claude-remote.sh | bash'"
           }
         ]
       },

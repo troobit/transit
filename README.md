@@ -6,7 +6,7 @@ Native iOS/iPadOS/macOS task tracker for agentic work.
 
 Transit is a personal kanban-style task tracker built for a single user across Apple devices. It provides a dashboard for tracking tasks as they move through defined stages, with CLI integration via App Intents and AI agent integration via a built-in MCP server.
 
-Transit sits alongside the existing tool ecosystem: [Orbit](https://github.com/ArjenSchwarz/orbit) (orchestrator), Starwave (spec workflow), and other project-specific utilities.
+Transit sits alongside the existing tool ecosystem: [Orbit](https://github.com/troobit/orbit) (orchestrator), Starwave (spec workflow), and other project-specific utilities.
 
 ## Features
 

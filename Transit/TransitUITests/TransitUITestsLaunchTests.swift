@@ -1,10 +1,3 @@
-//
-//  TransitUITestsLaunchTests.swift
-//  TransitUITests
-//
-//  Created by Arjen Schwarz on 9/2/2026.
-//
-
 import XCTest
 
 final class TransitUITestsLaunchTests: XCTestCase {

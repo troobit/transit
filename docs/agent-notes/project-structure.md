@@ -35,6 +35,23 @@ Gotchas:
 - CloudKit user data does not migrate across container renames — the new
   container starts empty.
 
+### Upstream reference policy
+
+This repo is a fork of `ArjenSchwarz/transit` (`upstream` remote; push disabled).
+Pull from upstream regularly. When upstream changes reintroduce `me.nore.ig` /
+`com.arjen` identifiers (e.g. new `Logger` subsystems), re-point them to the
+`rtob.dev` scheme during conflict resolution.
+
+Non-identifier references to the upstream developer are handled as follows:
+
+- **Keep as-is**: `LICENSE` (MIT requires retaining the original copyright
+  holder, Arjen Schwarz), historical spec documents and `.orbit` transcripts
+  (records of upstream work), and `.claude/hooks/session-start.sh`'s rune
+  download URL (`ArjenSchwarz/rune` — the `troobit/rune` fork has no release
+  binaries).
+- **Re-pointed to troobit forks**: README's Orbit link (`troobit/orbit`) and
+  `.claude/settings.json`'s claude-remote.sh URL (`troobit/agentic-coding`).
+
 ## Targets
 1. **Transit** — main app (iOS 26 / macOS 26)
 2. **TransitTests** — unit tests using Swift Testing framework
